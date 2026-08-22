@@ -1,0 +1,8 @@
+Host github-xiheng-static
+  HostName github.com
+  User git
+  IdentityFile /var/lib/xiheng-analysis-admin/.ssh/xiheng-static-deploy
+  IdentitiesOnly yes
+  BatchMode yes
+  StrictHostKeyChecking yes
+  UserKnownHostsFile /var/lib/xiheng-analysis-admin/.ssh/known_hosts

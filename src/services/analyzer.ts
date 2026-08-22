@@ -1,0 +1,542 @@
+import OpenAI from 'openai'
+import { zodTextFormat } from 'openai/helpers/zod'
+import YahooFinance from 'yahoo-finance2'
+import { z } from 'zod'
+import { analysisModel, analysisReasoningEffort } from '../lib/analysis-config.js'
+import { createAiReviewSchedule } from '../lib/review.js'
+import { sectorIds, sectorLabels } from '../lib/sector.js'
+import { requireValidSymbol } from '../lib/symbol.js'
+
+const researchId = z.enum(['business', 'industry', 'moat', 'management', 'financials', 'risk'])
+const rating = z.enum(['positive', 'uncertain', 'negative'])
+const scenarioId = z.enum(['bear', 'base', 'bull'])
+
+const reportSchema = z.object({
+  company: z.object({
+    name: z.string(),
+    symbol: z.string(),
+    market: z.string(),
+    sector: z.enum(sectorIds),
+    currency: z.string(),
+    price: z.number(),
+    priceAsOf: z.string(),
+  }),
+  thesis: z.object({
+    oneLine: z.string(),
+    whyIt: z.string(),
+    whyNow: z.string(),
+    fear: z.string(),
+    edge: z.string(),
+  }),
+  research: z.array(
+    z.object({
+      id: researchId,
+      title: z.string(),
+      conclusion: z.string(),
+      evidence: z.string(),
+      risk: z.string(),
+      rating,
+      sourceUrls: z.array(z.string()),
+    }),
+  ),
+  valuation: z.object({
+    holdingYears: z.number(),
+    scenarios: z.array(
+      z.object({
+        id: scenarioId,
+        label: z.string(),
+        value: z.number(),
+        probability: z.number(),
+        note: z.string(),
+      }),
+    ),
+  }),
+  kpis: z.array(
+    z.object({
+      id: z.string(),
+      priority: z.enum(['P0', 'P1', 'P2']),
+      name: z.string(),
+      hypothesis: z.string(),
+      current: z.number(),
+      threshold: z.number(),
+      unit: z.string(),
+      trigger: z.enum(['below', 'above']),
+      cadence: z.string(),
+    }),
+  ),
+  catalysts: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string(),
+      due: z.string(),
+      status: z.enum(['pending', 'fulfilled', 'missed', 'delayed']),
+    }),
+  ),
+  review: z.object({
+    nextReviewDate: z.string().describe('下次完整重估日期，严格使用 YYYY-MM-DD'),
+    reason: z.string().describe('为什么应在该日期重估，说明对应的财报、披露、催化剂或 KPI'),
+  }),
+  caveats: z.array(z.string()),
+})
+
+type ParsedReport = z.infer<typeof reportSchema>
+
+interface MarketQuote {
+  price: number
+  currency: string
+  market: string
+  asOf: string
+  sourceUrl: string
+  yahooSymbol: string
+}
+
+const foundationSchema = reportSchema.pick({
+  company: true,
+  thesis: true,
+  research: true,
+  caveats: true,
+})
+
+const researchSliceSchema = reportSchema.pick({
+  research: true,
+  caveats: true,
+})
+
+const decisionSchema = reportSchema.pick({
+  valuation: true,
+  kpis: true,
+  catalysts: true,
+  review: true,
+  caveats: true,
+})
+
+const today = () => new Date().toISOString().slice(0, 10)
+const retryDelaysMs = [5_000, 15_000, 30_000, 60_000, 120_000]
+
+const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds))
+
+const isRetryableApiError = (error: unknown) => {
+  if (!error || typeof error !== 'object') return false
+  const status = 'status' in error && typeof error.status === 'number' ? error.status : 0
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : ''
+  const name = 'name' in error && typeof error.name === 'string' ? error.name : ''
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : ''
+  return status === 408
+    || status === 409
+    || status === 429
+    || status >= 500
+    || /timeout|connection/i.test(name)
+    || /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE)$/i.test(code)
+    || /request timed out|fetch failed|connection (?:reset|closed)/i.test(message)
+}
+
+const apiErrorLabel = (error: unknown) => {
+  if (!error || typeof error !== 'object') return 'unknown error'
+  const status = 'status' in error && typeof error.status === 'number' ? String(error.status) : ''
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : ''
+  const name = 'name' in error && typeof error.name === 'string' ? error.name : ''
+  return [status, code, name].filter(Boolean).join(' ') || 'temporary API error'
+}
+
+const settleAll = async <Values extends readonly unknown[]>(
+  promises: { [Index in keyof Values]: Promise<Values[Index]> },
+): Promise<Values> => {
+  const results = await Promise.allSettled(promises)
+  const rejection = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  )
+  if (rejection) throw rejection.reason
+  return results.map((result) => (result as PromiseFulfilledResult<unknown>).value) as unknown as Values
+}
+
+const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] })
+const yahooQuoteCache = new Map<string, { quote: MarketQuote; expiresAt: number }>()
+const yahooQuoteCacheMs = 5 * 60 * 1000
+
+const toYahooSymbol = (symbol: string) => {
+  if (/^\d{6}\.SH$/i.test(symbol)) return symbol.replace(/\.SH$/i, '.SS')
+  return symbol
+}
+
+export const fetchYahooQuote = async (symbol: string): Promise<MarketQuote | null> => {
+  const yahooSymbol = toYahooSymbol(symbol)
+  const cached = yahooQuoteCache.get(yahooSymbol)
+  if (cached && cached.expiresAt > Date.now()) return cached.quote
+  if (cached) yahooQuoteCache.delete(yahooSymbol)
+
+  try {
+    const quote = await yahooFinance.quote(yahooSymbol, {
+      fields: [
+        'symbol',
+        'regularMarketPrice',
+        'regularMarketTime',
+        'currency',
+        'fullExchangeName',
+        'exchange',
+      ],
+    })
+    const price = Number(quote.regularMarketPrice)
+    if (!Number.isFinite(price) || price <= 0) return null
+    const quoteTime = quote.regularMarketTime instanceof Date
+      ? quote.regularMarketTime
+      : new Date(quote.regularMarketTime ?? Date.now())
+
+    const marketQuote = {
+      price,
+      currency: quote.currency?.trim().toUpperCase() || '',
+      market: quote.fullExchangeName || quote.exchange || '',
+      asOf: Number.isNaN(quoteTime.getTime()) ? new Date().toISOString() : quoteTime.toISOString(),
+      sourceUrl: `https://finance.yahoo.com/quote/${encodeURIComponent(yahooSymbol)}`,
+      yahooSymbol,
+    }
+    yahooQuoteCache.set(yahooSymbol, {
+      quote: marketQuote,
+      expiresAt: Date.now() + yahooQuoteCacheMs,
+    })
+    return marketQuote
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '未知错误'
+    console.warn(`Yahoo Finance quote fallback failed for ${yahooSymbol}: ${message}`)
+    return null
+  }
+}
+
+const canonicalUrl = (value: string) => {
+  try {
+    const url = new URL(value)
+    url.hash = ''
+    return `${url.origin}${url.pathname}`.replace(/\/$/, '')
+  } catch {
+    return ''
+  }
+}
+
+const hostLabel = (value: string) => {
+  try {
+    return new URL(value).hostname.replace(/^www\./, '')
+  } catch {
+    return '公开来源'
+  }
+}
+
+const extractToolUrls = (output: unknown) => {
+  const urls = new Set<string>()
+  if (!Array.isArray(output)) return urls
+
+  for (const item of output) {
+    if (!item || typeof item !== 'object' || !('type' in item) || item.type !== 'web_search_call') {
+      continue
+    }
+    const action = 'action' in item && item.action && typeof item.action === 'object' ? item.action : null
+    if (!action) continue
+    if ('sources' in action && Array.isArray(action.sources)) {
+      for (const source of action.sources) {
+        if (source && typeof source === 'object' && 'url' in source && typeof source.url === 'string') {
+          urls.add(source.url)
+        }
+      }
+    }
+    if ('url' in action && typeof action.url === 'string') urls.add(action.url)
+  }
+  return urls
+}
+
+const orderResearch = (research: ParsedReport['research']) => {
+  const order = ['business', 'industry', 'moat', 'management', 'financials', 'risk'] as const
+  return order.map((id) => research.find((module) => module.id === id)).filter(Boolean) as ParsedReport['research']
+}
+
+const sourceKind = (url: string) => {
+  const host = hostLabel(url)
+  if (/sec\.gov|hkex|cninfo|sse\.com|szse\.cn|nasdaq\.com|nyse\.com/i.test(host)) return 'regulatory' as const
+  if (/finance\.yahoo\.com/i.test(host)) return 'market-data' as const
+  if (/investor|ir\./i.test(url)) return 'company' as const
+  return 'other' as const
+}
+
+const normalizeScenarios = (report: ParsedReport) => {
+  const order = ['bear', 'base', 'bull'] as const
+  const byId = new Map(report.valuation.scenarios.map((scenario) => [scenario.id, scenario]))
+  const price = Math.max(report.company.price, 0)
+  const defaults = {
+    bear: { id: 'bear' as const, label: '熊市', value: price * 0.65, probability: 25, note: '数据不足时采用保守下行情景' },
+    base: { id: 'base' as const, label: '基准', value: price, probability: 50, note: '数据不足时锚定当前价格' },
+    bull: { id: 'bull' as const, label: '牛市', value: price * 1.35, probability: 25, note: '数据不足时采用有限上行情景' },
+  }
+  const scenarios = order.map((id) => byId.get(id) ?? defaults[id])
+  const total = scenarios.reduce((sum, scenario) => sum + scenario.probability, 0)
+  if (total !== 100) scenarios[1] = { ...scenarios[1], probability: scenarios[1].probability + (100 - total) }
+  return scenarios.map((scenario) => ({ ...scenario, value: Math.max(scenario.value, 0) }))
+}
+
+const createAnalysis = (
+  report: ParsedReport,
+  model: string,
+  verifiedUrls: Set<string>,
+  marketQuote: MarketQuote | null,
+) => {
+  const generatedAt = new Date().toISOString()
+  const review = createAiReviewSchedule(
+    report.review.nextReviewDate,
+    report.review.reason,
+    generatedAt,
+  )
+  const canonicalPairs: Array<[string, string]> = [...verifiedUrls]
+    .map((url): [string, string] => [canonicalUrl(url), url])
+    .filter(([key]) => Boolean(key))
+  const allowedByCanonical = new Map<string, string>(canonicalPairs)
+  const research = orderResearch(report.research).map((module) => ({
+    ...module,
+    sourceUrls: module.sourceUrls
+      .map((url) => allowedByCanonical.get(canonicalUrl(url)))
+      .filter((url): url is string => Boolean(url)),
+  }))
+  const sourceUsage = new Map<string, string[]>()
+  for (const module of research) {
+    for (const url of module.sourceUrls) {
+      const key = canonicalUrl(url)
+      sourceUsage.set(key, [...(sourceUsage.get(key) ?? []), module.title])
+    }
+  }
+  const quoteSourceKey = marketQuote ? canonicalUrl(marketQuote.sourceUrl) : ''
+  const sources = [...verifiedUrls].map((url) => {
+    const isQuoteSource = quoteSourceKey && canonicalUrl(url) === quoteSourceKey
+    return {
+      url,
+      label: isQuoteSource ? 'Yahoo Finance' : hostLabel(url),
+      domain: hostLabel(url),
+      usedFor: isQuoteSource
+        ? `价格兜底 · ${marketQuote?.yahooSymbol}`
+        : sourceUsage.get(canonicalUrl(url))?.join('、') || '联网检索证据',
+      publishedAt: isQuoteSource ? marketQuote?.asOf ?? null : null,
+      kind: sourceKind(url),
+    }
+  })
+  const coreResearch = research.filter((module) => module.id !== 'risk')
+  const riskModule = research.find((module) => module.id === 'risk')
+  const status = coreResearch.some((module) => module.rating === 'negative')
+    ? '否决 / 暂停'
+    : coreResearch.some((module) => module.rating === 'uncertain') || riskModule?.rating !== 'positive'
+      ? '待验证'
+      : '待人工签字'
+
+  return {
+    version: 1 as const,
+    company: {
+      name: report.company.name,
+      symbol: report.company.symbol.trim().toUpperCase(),
+      market: report.company.market,
+      sector: report.company.sector,
+      currency: report.company.currency.trim().toUpperCase() || 'CNY',
+      price: Math.max(report.company.price, 0),
+      updatedAt: report.company.priceAsOf || today(),
+      status,
+    },
+    thesis: report.thesis,
+    research,
+    valuation: {
+      ...report.valuation,
+      holdingYears: Math.max(Math.round(report.valuation.holdingYears), 1),
+      scenarios: normalizeScenarios(report),
+    },
+    kpis: report.kpis.slice(0, 6),
+    catalysts: report.catalysts.slice(0, 4),
+    automation: {
+      status: 'ai' as const,
+      generatedAt,
+      model,
+      ...review,
+      sources: sources.slice(0, 20),
+      caveats: report.caveats,
+    },
+  }
+}
+
+const systemInstructions = `你是一名谨慎、可审计的公开股票研究助理。你生成研究初稿，不生成个性化投资建议，也不替用户做最终买卖签字。
+
+证据规则：
+1. 必须使用 web search。优先级依次为：交易所/监管披露与审计报告；公司投资者关系材料；可靠市场数据；高质量行业资料；媒体只作线索。
+2. 最新价格必须注明截至日期与币种；无法交叉核验时价格填 0，并在 caveats 说明。绝不猜数字。
+3. 事实、估计和推断必须在措辞中区分。关键主张缺少一手来源时 rating 必须是 uncertain。
+4. 每个模块的 sourceUrls 只能填写本次 web search 实际打开或返回的 URL；不得编造引用。
+5. 估值必须是熊/基/牛区间，概率合计 100；说明关键假设，不给伪精确单点结论。
+6. 跟踪项必须是可观察 KPI，每项包含当前值、阈值、方向与更新频率。没有可验证数值的指标不要硬填。
+7. 风险模块至少包含一条“指标 + 阈值 + 时限 + 动作”的可证伪描述。risk 是主动进行的反方压力测试，不是天然否决票；其 rating 表示反方证据对核心论点的实质杀伤程度：negative 仅用于已有较强可核验证据足以动摇核心论点，uncertain 用于风险合理但尚未发生或证据不足，positive 用于压力测试后核心论点仍可成立。不得仅因该模块负责提出反对声音就标为 negative。
+8. company.sector 必须按公司主要收入、资产暴露与核心业务选择一个标准板块：${sectorIds.map((id) => `${id}=${sectorLabels[id]}`).join('，')}。ETF与投资信托归 funds；多元化公司按主要业务归类；只有无法核验主业时才使用 other。
+9. 完整分析必须安排下一次重估：选择未来 120 天内最早会实质更新核心判断的财报、监管披露、明确催化剂或关键 KPI 更新日；必须晚于分析日，使用 YYYY-MM-DD，并说明理由。普通股价波动不能作为唯一理由；无法确认事件日时按约 90 天季度周期安排并如实说明。
+
+严格只返回当前调用指定的研究模块。模块定义为：business 业务拆解，industry 行业竞争，moat 护城河，management 管理治理，financials 财务验证，risk 风险反方。每个字段最多 1 句，输出使用简洁中文。`
+
+const runAnalysisPart = async <Schema extends z.ZodType>(
+  client: OpenAI,
+  schema: Schema,
+  name: string,
+  input: string,
+  maxOutputTokens: number,
+) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const result = await client.responses.parse({
+        model: analysisModel,
+        store: false,
+        reasoning: { effort: analysisReasoningEffort },
+        instructions: systemInstructions,
+        input,
+        tools: [{ type: 'web_search', search_context_size: 'low' }],
+        tool_choice: 'auto',
+        include: ['web_search_call.action.sources'],
+        text: { format: zodTextFormat(schema, name) },
+        max_output_tokens: maxOutputTokens,
+      })
+      if (!result.output_parsed) throw new Error(`${name} 未返回可解析结果`)
+      return {
+        data: result.output_parsed as z.infer<Schema>,
+        urls: extractToolUrls(result.output),
+      }
+    } catch (error) {
+      const delay = retryDelaysMs[attempt]
+      if (delay === undefined || !isRetryableApiError(error)) throw error
+      console.warn(
+        `${name} received ${apiErrorLabel(error)}; retrying ${attempt + 2}/${retryDelaysMs.length + 1} in ${delay / 1000}s`,
+      )
+      await sleep(delay)
+    }
+  }
+}
+
+const createOpenAIClient = () => {
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error('服务端尚未配置 OPENAI_API_KEY。')
+  }
+  const baseURL = process.env.OPENAI_BASE_URL?.trim()
+  return new OpenAI({
+    apiKey: process.env.OPENAI_API_KEY,
+    maxRetries: 0,
+    timeout: 15 * 60_000,
+    ...(baseURL ? { baseURL } : {}),
+  })
+}
+
+export const analyzeRiskModule = async (rawSymbol: string) => {
+  const symbol = requireValidSymbol(rawSymbol)
+  const client = createOpenAIClient()
+  const part = await runAnalysisPart(
+    client,
+    researchSliceSchema,
+    'stock_risk_countercase',
+    `截至 ${today()}，证券代码 ${symbol}。只完成一个 id 为 risk 的风险反方模块。主动攻击当前投资主论点，给出最强反方证据和至少一条“指标 + 阈值 + 时限 + 动作”的可证伪条件。客观评估反方证据的实质杀伤程度：negative 仅用于已有较强可核验证据足以动摇核心论点，uncertain 用于风险合理但尚未发生或证据不足，positive 用于压力测试后核心论点仍可成立。不得因为该模块负责提出反对声音就直接评级 negative。最多保留 5 个关键 URL。`,
+    900,
+  )
+  const rawModule = part.data.research.find((module) => module.id === 'risk')
+  if (!rawModule) throw new Error('风险反方调用未返回 risk 模块')
+
+  const allowedByCanonical = new Map(
+    [...part.urls]
+      .map((url): [string, string] => [canonicalUrl(url), url])
+      .filter(([key]) => Boolean(key)),
+  )
+  const module = {
+    ...rawModule,
+    sourceUrls: rawModule.sourceUrls
+      .map((url) => allowedByCanonical.get(canonicalUrl(url)))
+      .filter((url): url is string => Boolean(url)),
+  }
+  const sources = [...part.urls].map((url) => ({
+    url,
+    label: hostLabel(url),
+    domain: hostLabel(url),
+    usedFor: module.title,
+    publishedAt: null,
+    kind: sourceKind(url),
+  }))
+
+  return {
+    module,
+    sources,
+    caveats: part.data.caveats,
+    generatedAt: new Date().toISOString(),
+    model: analysisModel,
+  }
+}
+
+export const analyzeSymbol = async (rawSymbol: string) => {
+  const symbol = requireValidSymbol(rawSymbol)
+  const client = createOpenAIClient()
+
+  const subject = `截至 ${today()}，证券代码 ${symbol}`
+  const [foundation, moatGovernance, financeRisk, decision] = await settleAll([
+      runAnalysisPart(
+        client,
+        foundationSchema,
+        'stock_foundation',
+        `${subject}。确认证券身份并只完成 company、thesis、business 与 industry 两个研究模块。company.sector 按主要收入与核心业务选择标准板块，不得因公司名称模糊就默认 other。优先一手来源，最多保留 5 个关键 URL。若代码有歧义写入 caveats。`,
+        1500,
+      ),
+      runAnalysisPart(
+        client,
+        researchSliceSchema,
+        'stock_moat_governance',
+        `${subject}。只完成 moat 与 management 两个研究模块，重点核验护城河攻击测试、治理和资本配置；最多保留 5 个关键 URL。`,
+        1200,
+      ),
+      runAnalysisPart(
+        client,
+        researchSliceSchema,
+        'stock_finance_risk',
+        `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。`,
+        1300,
+      ),
+      runAnalysisPart(
+        client,
+        decisionSchema,
+        'stock_value_monitor',
+        `${subject}。只完成 valuation、3—5 个可量化 kpis、最多 3 个 catalysts 和 review。熊/基/牛概率合计必须为 100，估值币种与该证券交易币种一致。review 必须给出未来 120 天内的 YYYY-MM-DD，优先选择最早会更新核心判断的财报、监管披露、明确催化剂或关键 KPI 日期，并简述理由；无法确认时按约 90 天季度周期安排。`,
+        1400,
+      ),
+  ] as const)
+
+  const report: ParsedReport = {
+    company: { ...foundation.data.company, symbol },
+    thesis: foundation.data.thesis,
+    research: [
+      ...foundation.data.research,
+      ...moatGovernance.data.research,
+      ...financeRisk.data.research,
+    ],
+    valuation: decision.data.valuation,
+    kpis: decision.data.kpis,
+    catalysts: decision.data.catalysts,
+    review: decision.data.review,
+    caveats: [
+      ...foundation.data.caveats,
+      ...moatGovernance.data.caveats,
+      ...financeRisk.data.caveats,
+      ...decision.data.caveats,
+    ],
+  }
+  const verifiedUrls = new Set<string>()
+  for (const part of [foundation, moatGovernance, financeRisk, decision]) {
+    for (const url of part.urls) verifiedUrls.add(url)
+  }
+  let marketQuote: MarketQuote | null = null
+  if (!(report.company.price > 0)) {
+    marketQuote = await fetchYahooQuote(symbol)
+    if (marketQuote) {
+      report.company = {
+        ...report.company,
+        price: marketQuote.price,
+        currency: marketQuote.currency || report.company.currency,
+        market: marketQuote.market || report.company.market,
+        priceAsOf: marketQuote.asOf,
+      }
+      report.caveats.push(
+        `模型未取得可核验价格；现价由 Yahoo Finance 兜底，代码 ${marketQuote.yahooSymbol}，行情时间 ${marketQuote.asOf}。`,
+      )
+      verifiedUrls.add(marketQuote.sourceUrl)
+    } else {
+      report.caveats.push('模型与 Yahoo Finance 均未取得可核验价格；价格相关回报指标暂停计算。')
+    }
+  }
+  const analysis = createAnalysis(report, analysisModel, verifiedUrls, marketQuote)
+  return { analysis, sourceCount: verifiedUrls.size, model: analysisModel }
+}

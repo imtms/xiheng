@@ -1,0 +1,191 @@
+import { execFile } from 'node:child_process'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import type { ReviewSource } from '../lib/review.js'
+import { inferSector, isSectorId, type SectorId } from '../lib/sector.js'
+import { requireValidSymbol } from '../lib/symbol.js'
+
+const execFileAsync = promisify(execFile)
+
+interface ManifestTarget {
+  symbol: string
+  name: string | null
+  market: string | null
+  sector?: SectorId
+  analyzedAt: string
+  nextReviewAt?: string
+  reviewReason?: string
+  reviewSource?: ReviewSource
+}
+
+interface TargetManifest {
+  version: 1
+  generatedAt: string
+  targets: ManifestTarget[]
+}
+
+interface PublishableAnalysis {
+  company: {
+    symbol: string
+    name: string
+    market: string
+    sector?: SectorId
+  }
+  thesis?: Record<string, unknown>
+  research?: Array<Record<string, unknown>>
+  automation?: {
+    generatedAt?: string
+    nextReviewAt?: string
+    reviewReason?: string
+    reviewSource?: ReviewSource
+  }
+}
+
+export const frontendRepoPath = path.resolve(
+  process.env.FRONTEND_REPO_PATH?.trim() || path.resolve(process.cwd(), '../stock-analysis-web'),
+)
+
+const manifestPath = path.join(frontendRepoPath, 'public/data/index.json')
+const targetsDirectory = path.join(frontendRepoPath, 'public/data/targets')
+
+const writeJsonAtomic = async (filePath: string, value: unknown) => {
+  await mkdir(path.dirname(filePath), { recursive: true })
+  const temporaryPath = `${filePath}.${process.pid}.tmp`
+  await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  await rename(temporaryPath, filePath)
+}
+
+export const readManifest = async (): Promise<TargetManifest> => {
+  try {
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as TargetManifest
+    return {
+      version: 1,
+      generatedAt: manifest.generatedAt,
+      targets: Array.isArray(manifest.targets) ? manifest.targets : [],
+    }
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : ''
+    if (code === 'ENOENT') return { version: 1, generatedAt: new Date().toISOString(), targets: [] }
+    throw error
+  }
+}
+
+export const readAnalysis = async <T>(rawSymbol: string): Promise<T> => {
+  const symbol = requireValidSymbol(rawSymbol)
+  return JSON.parse(await readFile(path.join(targetsDirectory, `${symbol}.json`), 'utf8')) as T
+}
+
+export const saveAnalysis = async <T extends PublishableAnalysis>(analysis: T) => {
+  const symbol = requireValidSymbol(analysis.company.symbol)
+  const analyzedAt = analysis.automation?.generatedAt || new Date().toISOString()
+  const targetPath = path.join(targetsDirectory, `${symbol}.json`)
+  const manifest = await readManifest()
+  const nextTarget: ManifestTarget = {
+    symbol,
+    name: analysis.company.name,
+    market: analysis.company.market,
+    sector: isSectorId(analysis.company.sector) ? analysis.company.sector : inferSector(analysis),
+    analyzedAt,
+    ...(analysis.automation?.nextReviewAt ? { nextReviewAt: analysis.automation.nextReviewAt } : {}),
+    ...(analysis.automation?.reviewReason ? { reviewReason: analysis.automation.reviewReason } : {}),
+    ...(analysis.automation?.reviewSource ? { reviewSource: analysis.automation.reviewSource } : {}),
+  }
+  const targets = [
+    nextTarget,
+    ...manifest.targets.filter((target) => target.symbol !== symbol),
+  ].sort((left, right) => left.symbol.localeCompare(right.symbol))
+
+  await writeJsonAtomic(targetPath, analysis)
+  await writeJsonAtomic(manifestPath, {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    targets,
+  } satisfies TargetManifest)
+}
+
+export const rebuildManifestSectors = async () => {
+  const manifest = await readManifest()
+  let changed = 0
+  const counts: Partial<Record<SectorId, number>> = {}
+  const targets: ManifestTarget[] = []
+
+  for (const target of manifest.targets) {
+    const analysis = await readAnalysis<PublishableAnalysis>(target.symbol)
+    const sector = isSectorId(analysis.company.sector) ? analysis.company.sector : inferSector(analysis)
+    counts[sector] = (counts[sector] ?? 0) + 1
+    if (target.sector !== sector) changed += 1
+    targets.push({ ...target, sector })
+  }
+
+  if (changed > 0) {
+    await writeJsonAtomic(manifestPath, {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      targets,
+    } satisfies TargetManifest)
+  }
+
+  return { total: targets.length, changed, counts }
+}
+
+export const deleteAnalysis = async (rawSymbol: string) => {
+  const symbol = requireValidSymbol(rawSymbol)
+  const targetPath = path.join(targetsDirectory, `${symbol}.json`)
+  const manifest = await readManifest()
+  const hadManifestTarget = manifest.targets.some((target) => target.symbol === symbol)
+  let removedFile = false
+
+  try {
+    await unlink(targetPath)
+    removedFile = true
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : ''
+    if (code !== 'ENOENT') throw error
+  }
+
+  if (hadManifestTarget) {
+    await writeJsonAtomic(manifestPath, {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      targets: manifest.targets.filter((target) => target.symbol !== symbol),
+    } satisfies TargetManifest)
+  }
+
+  return { removed: removedFile || hadManifestTarget }
+}
+
+const runGit = (args: string[]) => execFileAsync('git', ['-C', frontendRepoPath, ...args])
+
+export const pushAnalyses = async (symbols: string[], deletedSymbols: string[] = []) => {
+  const validSymbols = [...new Set(symbols.map(requireValidSymbol))]
+  const validDeletedSymbols = [...new Set(deletedSymbols.map(requireValidSymbol))]
+  if (validSymbols.length === 0 && validDeletedSymbols.length === 0) return { committed: false }
+
+  await runGit([
+    'add',
+    '-A',
+    '--',
+    'public/data/index.json',
+    ...validSymbols.map((symbol) => `public/data/targets/${symbol}.json`),
+    ...validDeletedSymbols.map((symbol) => `public/data/targets/${symbol}.json`),
+  ])
+  let committed = false
+  try {
+    await runGit(['diff', '--cached', '--quiet'])
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+    if (code !== 1) throw error
+    const message = validSymbols.length === 0 && validDeletedSymbols.length === 1
+      ? `Delete ${validDeletedSymbols[0]} analysis`
+      : validDeletedSymbols.length === 0 && validSymbols.length === 1
+        ? `Publish ${validSymbols[0]} analysis`
+        : `Publish ${validSymbols.length + validDeletedSymbols.length} stock analysis changes`
+    await runGit(['commit', '-m', message])
+    committed = true
+  }
+
+  await runGit(['pull', '--rebase', 'origin', 'main'])
+  await runGit(['push', 'origin', 'main'])
+  return { committed }
+}
