@@ -131,17 +131,27 @@ export const recoverInterruptedTasks = async () => {
 
 export const listTasks = async () => {
   await saveQueue
-  const order: Record<TaskStatus, number> = { analyzing: 0, waiting: 1, failed: 2, ready: 3 }
+  const sortGroup = (task: AnalysisTask) => {
+    if (task.status === 'analyzing') return 0
+    if (task.pendingPush) return 1
+    if (isReviewDue(task.nextReviewAt)) return 2
+    if (task.status === 'waiting') return 3
+    if (task.status === 'failed') return 4
+    return 5
+  }
+
   return [...tasks.values()].sort((left, right) => {
-    const statusOrder = order[left.status] - order[right.status]
-    if (left.status === 'analyzing' || right.status === 'analyzing') {
-      return statusOrder || right.requestedAt.localeCompare(left.requestedAt)
+    const groupOrder = sortGroup(left) - sortGroup(right)
+    if (groupOrder !== 0) return groupOrder
+    if (isReviewDue(left.nextReviewAt) && isReviewDue(right.nextReviewAt)) {
+      return (left.nextReviewAt ?? '').localeCompare(right.nextReviewAt ?? '')
+        || left.symbol.localeCompare(right.symbol)
     }
-    const reviewOrder = Number(isReviewDue(right.nextReviewAt)) - Number(isReviewDue(left.nextReviewAt))
-    return reviewOrder
-      || statusOrder
-      || (left.nextReviewAt ?? '').localeCompare(right.nextReviewAt ?? '')
+    return (right.lastAnalyzedAt ?? right.requestedAt).localeCompare(
+      left.lastAnalyzedAt ?? left.requestedAt,
+    )
       || right.requestedAt.localeCompare(left.requestedAt)
+      || left.symbol.localeCompare(right.symbol)
   })
 }
 
