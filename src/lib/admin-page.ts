@@ -61,7 +61,7 @@ export const adminPage = `<!doctype html>
 <body>
   <header><div class="bar"><span class="mark">析</span><strong>独立分析后台</strong></div></header>
   <main>
-    <p class="eyebrow">GPT-5.6 Sol · xhigh · 静态 JSON 发布</p>
+    <p class="eyebrow">GPT-6 Sol · xhigh · 静态 JSON 发布</p>
     <h1>分析管理</h1>
     <p class="lead">模型分析完成后会安排下一次重估日期，并先生成本地 JSON、标记为待推送。积攒一批后，再手动合并成一次 GitHub 提交与 Vercel 部署。</p>
     <div class="controls">
