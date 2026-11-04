@@ -14,6 +14,9 @@ interface ManifestTarget {
   market: string | null
   sector?: SectorId
   analyzedAt: string
+  price?: number | null
+  currency?: string
+  expectedValue?: number | null
   nextReviewAt?: string
   reviewReason?: string
   reviewSource?: ReviewSource
@@ -31,6 +34,11 @@ interface PublishableAnalysis {
     name: string
     market: string
     sector?: SectorId
+    price?: number
+    currency?: string
+  }
+  valuation?: {
+    scenarios: Array<{ value: number; probability: number }>
   }
   thesis?: Record<string, unknown>
   research?: Array<Record<string, unknown>>
@@ -54,6 +62,23 @@ const writeJsonAtomic = async (filePath: string, value: unknown) => {
   const temporaryPath = `${filePath}.${process.pid}.tmp`
   await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
   await rename(temporaryPath, filePath)
+}
+
+const valuationSummary = (analysis: PublishableAnalysis) => {
+  const price = analysis.company.price
+  const scenarios = analysis.valuation?.scenarios ?? []
+  const hasValuation = scenarios.length > 0 && scenarios.every(
+    (scenario) => Number.isFinite(scenario.value) && Number.isFinite(scenario.probability),
+  )
+  return {
+    price: typeof price === 'number' && Number.isFinite(price) && price > 0
+      ? price
+      : null,
+    currency: analysis.company.currency?.trim().toUpperCase() || 'CNY',
+    expectedValue: hasValuation
+      ? scenarios.reduce((total, scenario) => total + scenario.value * (scenario.probability / 100), 0)
+      : null,
+  }
 }
 
 export const readManifest = async (): Promise<TargetManifest> => {
@@ -87,6 +112,7 @@ export const saveAnalysis = async <T extends PublishableAnalysis>(analysis: T) =
     market: analysis.company.market,
     sector: isSectorId(analysis.company.sector) ? analysis.company.sector : inferSector(analysis),
     analyzedAt,
+    ...valuationSummary(analysis),
     ...(analysis.automation?.nextReviewAt ? { nextReviewAt: analysis.automation.nextReviewAt } : {}),
     ...(analysis.automation?.reviewReason ? { reviewReason: analysis.automation.reviewReason } : {}),
     ...(analysis.automation?.reviewSource ? { reviewSource: analysis.automation.reviewSource } : {}),
@@ -127,6 +153,30 @@ export const rebuildManifestSectors = async () => {
   }
 
   return { total: targets.length, changed, counts }
+}
+
+export const rebuildManifestValuations = async () => {
+  const manifest = await readManifest()
+  let changed = 0
+  const targets: ManifestTarget[] = []
+
+  for (const target of manifest.targets) {
+    const summary = valuationSummary(await readAnalysis<PublishableAnalysis>(target.symbol))
+    if (target.price !== summary.price
+      || target.currency !== summary.currency
+      || target.expectedValue !== summary.expectedValue) changed += 1
+    targets.push({ ...target, ...summary })
+  }
+
+  if (changed > 0) {
+    await writeJsonAtomic(manifestPath, {
+      ...manifest,
+      generatedAt: new Date().toISOString(),
+      targets,
+    })
+  }
+
+  return { total: targets.length, changed }
 }
 
 export const deleteAnalysis = async (rawSymbol: string) => {

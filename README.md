@@ -18,6 +18,8 @@
 
 完整分析会按公司主要收入、资产暴露和核心业务生成标准化 `company.sector`，并持久化到前端 `public/data/index.json`。可选板块为 technology、healthcare、industrial、energy、consumer、financial、materials、funds 和 other；只有无法核验主业时才允许 other。旧数据可用 `npm run rebuild-sectors` 从已有分析文本重建板块索引，不会重跑模型或修改研究结论。
 
+静态索引还包含每个标的的分析时价格 `price`、币种 `currency` 与概率加权期望价值 `expectedValue`，供首页展示估值和计算潜在空间。完整分析和反方模块保存时都会更新这三个摘要字段；旧分析可运行 `npm run rebuild-valuations` 补齐，只读取现有 JSON，不调用模型。
+
 模型网关的 408、429 和 5xx 短时错误会有限次数地退避重试；参数或永久认证错误不会被静默忽略。
 
 ## 启动

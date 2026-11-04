@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node --input-type=module --eval \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc",
     "rebuild-sectors": "npm run build && node dist/scripts/rebuild-sectors.js",
+    "rebuild-valuations": "npm run build && node dist/scripts/rebuild-valuations.js",
     "start": "node dist/index.js"
   },
   "dependencies": {
