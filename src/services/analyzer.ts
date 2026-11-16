@@ -112,6 +112,15 @@ const decisionSchema = reportSchema.pick({
 
 const today = () => new Date().toISOString().slice(0, 10)
 const retryDelaysMs = [5_000, 15_000, 30_000, 60_000, 120_000]
+// Responses counts reasoning tokens as output, even before any JSON is emitted.
+const outputTokenLimits = [25_000, 50_000] as const
+const analysisPartLabels: Record<string, string> = {
+  stock_foundation: '基础研究',
+  stock_moat_governance: '护城河与治理',
+  stock_finance_risk: '财务与风险',
+  stock_value_monitor: '估值与跟踪',
+  stock_risk_countercase: '风险反方',
+}
 
 const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 
@@ -372,9 +381,11 @@ const runAnalysisPart = async <Schema extends z.ZodType>(
   schema: Schema,
   name: string,
   input: string,
-  maxOutputTokens: number,
 ) => {
-  for (let attempt = 0; ; attempt += 1) {
+  const label = analysisPartLabels[name] || name
+  let tokenAttempt = 0
+  let apiAttempt = 0
+  for (;;) {
     try {
       const result = await client.responses.parse({
         model: analysisModel,
@@ -386,19 +397,50 @@ const runAnalysisPart = async <Schema extends z.ZodType>(
         tool_choice: 'auto',
         include: ['web_search_call.action.sources'],
         text: { format: zodTextFormat(schema, name) },
-        max_output_tokens: maxOutputTokens,
+        max_output_tokens: outputTokenLimits[tokenAttempt],
       })
-      if (!result.output_parsed) throw new Error(`${name} 未返回可解析结果`)
+      const refusal = result.output.some((item) => item.type === 'message'
+        && item.content.some((content) => content.type === 'refusal'))
+      if (refusal || result.incomplete_details?.reason === 'content_filter') {
+        throw new Error(`${label}被模型拒绝或内容过滤，未生成分析；请检查输入后重试。`)
+      }
+      if (result.status === 'incomplete' && result.incomplete_details?.reason === 'max_output_tokens') {
+        console.warn(`${name} reached output limit`, {
+          responseId: result.id,
+          limit: outputTokenLimits[tokenAttempt],
+          outputTokens: result.usage?.output_tokens,
+          reasoningTokens: result.usage?.output_tokens_details?.reasoning_tokens,
+        })
+        if (tokenAttempt < outputTokenLimits.length - 1) {
+          tokenAttempt += 1
+          continue
+        }
+        throw new Error(`${label}已达到 ${outputTokenLimits[tokenAttempt]} token 上限（含推理），仍未完成；请稍后重试。`)
+      }
+      if ((result.status && result.status !== 'completed') || !result.output_parsed) {
+        console.warn(`${name} returned no usable result`, {
+          responseId: result.id,
+          status: result.status,
+          reason: result.incomplete_details?.reason,
+          errorCode: result.error?.code,
+          outputTypes: result.output.map((item) => item.type),
+        })
+        throw new Error(`${label}未生成完整结构化结果（${result.error?.code || result.incomplete_details?.reason || result.status || 'empty_output'}），请稍后重试。`)
+      }
       return {
         data: result.output_parsed as z.infer<Schema>,
         urls: extractToolUrls(result.output),
       }
     } catch (error) {
-      const delay = retryDelaysMs[attempt]
+      if (error instanceof SyntaxError || error instanceof z.ZodError) {
+        throw new Error(`${label}返回的内容未通过结构校验，请重新分析。`, { cause: error })
+      }
+      const delay = retryDelaysMs[apiAttempt]
       if (delay === undefined || !isRetryableApiError(error)) throw error
       console.warn(
-        `${name} received ${apiErrorLabel(error)}; retrying ${attempt + 2}/${retryDelaysMs.length + 1} in ${delay / 1000}s`,
+        `${name} received ${apiErrorLabel(error)}; retrying ${apiAttempt + 2}/${retryDelaysMs.length + 1} in ${delay / 1000}s`,
       )
+      apiAttempt += 1
       await sleep(delay)
     }
   }
@@ -425,7 +467,6 @@ export const analyzeRiskModule = async (rawSymbol: string) => {
     researchSliceSchema,
     'stock_risk_countercase',
     `截至 ${today()}，证券代码 ${symbol}。只完成一个 id 为 risk 的风险反方模块。主动攻击当前投资主论点，给出最强反方证据和至少一条“指标 + 阈值 + 时限 + 动作”的可证伪条件。客观评估反方证据的实质杀伤程度：negative 仅用于已有较强可核验证据足以动摇核心论点，uncertain 用于风险合理但尚未发生或证据不足，positive 用于压力测试后核心论点仍可成立。不得因为该模块负责提出反对声音就直接评级 negative。最多保留 5 个关键 URL。`,
-    900,
   )
   const rawModule = part.data.research.find((module) => module.id === 'risk')
   if (!rawModule) throw new Error('风险反方调用未返回 risk 模块')
@@ -470,28 +511,24 @@ export const analyzeSymbol = async (rawSymbol: string) => {
         foundationSchema,
         'stock_foundation',
         `${subject}。确认证券身份并只完成 company、thesis、business 与 industry 两个研究模块。company.sector 按主要收入与核心业务选择标准板块，不得因公司名称模糊就默认 other。优先一手来源，最多保留 5 个关键 URL。若代码有歧义写入 caveats。`,
-        1500,
       ),
       runAnalysisPart(
         client,
         researchSliceSchema,
         'stock_moat_governance',
         `${subject}。只完成 moat 与 management 两个研究模块，重点核验护城河攻击测试、治理和资本配置；最多保留 5 个关键 URL。`,
-        1200,
       ),
       runAnalysisPart(
         client,
         researchSliceSchema,
         'stock_finance_risk',
         `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。`,
-        1300,
       ),
       runAnalysisPart(
         client,
         decisionSchema,
         'stock_value_monitor',
         `${subject}。只完成 valuation、3—5 个可量化 kpis、最多 3 个 catalysts 和 review。熊/基/牛概率合计必须为 100，估值币种与该证券交易币种一致。review 必须给出未来 120 天内的 YYYY-MM-DD，优先选择最早会更新核心判断的财报、监管披露、明确催化剂或关键 KPI 日期，并简述理由；无法确认时按约 90 天季度周期安排。`,
-        1400,
       ),
   ] as const)
 

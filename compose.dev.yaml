@@ -1,0 +1,45 @@
+name: xiheng-admin-local
+services:
+  dev:
+    image: oven/bun:1.3.2
+    working_dir: /workspace
+    environment:
+      WATCHPACK_POLLING: "true"
+      CHOKIDAR_USEPOLLING: "true"
+      BUN_INSTALL_CACHE_DIR: /tmp/bun-cache
+      TASKS_FILE: /state/tasks.json
+      HOST: 0.0.0.0
+      PORT: "8787"
+      FRONTEND_REPO_PATH: /frontend
+    volumes:
+      - ./src:/workspace/src
+      - ./scripts:/workspace/scripts
+      - ./tests:/workspace/tests
+      - ./package.json:/workspace/package.json
+      - ./bun.lock:/workspace/bun.lock
+      - ./tsconfig.json:/workspace/tsconfig.json
+      - build_dist:/workspace/dist
+      - state:/state
+      - ../stock-analysis-web/public:/frontend/public
+      - type: volume
+        source: frontend_dist
+        target: /frontend/dist
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: node_modules
+        target: /workspace/node_modules
+        volume:
+          nocopy: true
+    ports:
+      - "127.0.0.1:18787:8787"
+    command: ["bun", "run", "dev"]
+volumes:
+  state:
+  node_modules:
+    name: xiheng-admin-local_bun_node_modules
+  build_dist:
+  frontend_dist:
+    name: xiheng-web-local_build_dist
+    external: true

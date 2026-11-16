@@ -10,8 +10,9 @@ Group=xiheng
 WorkingDirectory=/opt/xiheng-analysis-admin
 Environment=NODE_ENV=production
 Environment=HOME=/var/lib/xiheng-analysis-admin
-Environment=PATH=/opt/node-v22/bin:/usr/bin:/bin
-ExecStart=/opt/node-v22/bin/node /opt/xiheng-analysis-admin/dist/index.js
+Environment=PATH=/opt/bun-v1.3.2/bin:/usr/bin:/bin
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ExecStart=/opt/bun-v1.3.2/bin/bun /opt/xiheng-analysis-admin/dist/index.js
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
