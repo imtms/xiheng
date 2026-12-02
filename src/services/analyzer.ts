@@ -3,6 +3,7 @@ import { zodTextFormat } from 'openai/helpers/zod'
 import YahooFinance from 'yahoo-finance2'
 import { z } from 'zod'
 import { analysisModel, analysisReasoningEffort } from '../lib/analysis-config.js'
+import { computeStrictDcf, dcfModelInputSchema, type StrictDcfResult } from '../lib/dcf-engine.js'
 import { createAiReviewSchedule } from '../lib/review.js'
 import { sectorIds, sectorLabels } from '../lib/sector.js'
 import { requireValidSymbol } from '../lib/symbol.js'
@@ -119,6 +120,7 @@ const analysisPartLabels: Record<string, string> = {
   stock_moat_governance: '护城河与治理',
   stock_finance_risk: '财务与风险',
   stock_value_monitor: '估值与跟踪',
+  stock_strict_dcf: '严格 FCFF DCF',
   stock_risk_countercase: '风险反方',
 }
 
@@ -283,6 +285,7 @@ const createAnalysis = (
   model: string,
   verifiedUrls: Set<string>,
   marketQuote: MarketQuote | null,
+  strictDcf: StrictDcfResult,
 ) => {
   const generatedAt = new Date().toISOString()
   const review = createAiReviewSchedule(
@@ -306,6 +309,10 @@ const createAnalysis = (
       const key = canonicalUrl(url)
       sourceUsage.set(key, [...(sourceUsage.get(key) ?? []), module.title])
     }
+  }
+  for (const url of strictDcf.sourceUrls) {
+    const key = canonicalUrl(url)
+    if (key) sourceUsage.set(key, [...new Set([...(sourceUsage.get(key) ?? []), '严格 FCFF DCF'])])
   }
   const quoteSourceKey = marketQuote ? canonicalUrl(marketQuote.sourceUrl) : ''
   const sources = [...verifiedUrls].map((url) => {
@@ -347,6 +354,7 @@ const createAnalysis = (
       ...report.valuation,
       holdingYears: Math.max(Math.round(report.valuation.holdingYears), 1),
       scenarios: normalizeScenarios(report),
+      strictDcf,
     },
     kpis: report.kpis.slice(0, 6),
     catalysts: report.catalysts.slice(0, 4),
@@ -355,7 +363,7 @@ const createAnalysis = (
       generatedAt,
       model,
       ...review,
-      sources: sources.slice(0, 20),
+      sources: sources.slice(0, 24),
       caveats: report.caveats,
     },
   }
@@ -504,76 +512,114 @@ export const analyzeSymbol = async (rawSymbol: string) => {
   const symbol = requireValidSymbol(rawSymbol)
   const client = createOpenAIClient()
 
-  const subject = `截至 ${today()}，证券代码 ${symbol}`
-  const [foundation, moatGovernance, financeRisk, decision] = await settleAll([
-      runAnalysisPart(
-        client,
-        foundationSchema,
-        'stock_foundation',
-        `${subject}。确认证券身份并只完成 company、thesis、business 与 industry 两个研究模块。company.sector 按主要收入与核心业务选择标准板块，不得因公司名称模糊就默认 other。优先一手来源，最多保留 5 个关键 URL。若代码有歧义写入 caveats。`,
-      ),
-      runAnalysisPart(
-        client,
-        researchSliceSchema,
-        'stock_moat_governance',
-        `${subject}。只完成 moat 与 management 两个研究模块，重点核验护城河攻击测试、治理和资本配置；最多保留 5 个关键 URL。`,
-      ),
-      runAnalysisPart(
-        client,
-        researchSliceSchema,
-        'stock_finance_risk',
-        `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。`,
-      ),
-      runAnalysisPart(
-        client,
-        decisionSchema,
-        'stock_value_monitor',
-        `${subject}。只完成 valuation、3—5 个可量化 kpis、最多 3 个 catalysts 和 review。熊/基/牛概率合计必须为 100，估值币种与该证券交易币种一致。review 必须给出未来 120 天内的 YYYY-MM-DD，优先选择最早会更新核心判断的财报、监管披露、明确催化剂或关键 KPI 日期，并简述理由；无法确认时按约 90 天季度周期安排。`,
-      ),
+  const analysisDate = today()
+  const subject = `截至 ${analysisDate}，证券代码 ${symbol}`
+
+  // Stage 1: 3 parallel fundamental research calls
+  const [foundation, moatGovernance, financeRisk] = await settleAll([
+    runAnalysisPart(
+      client,
+      foundationSchema,
+      'stock_foundation',
+      `${subject}。确认证券身份并只完成 company、thesis、business 与 industry 两个研究模块。company.sector 按主要收入与核心业务选择标准板块，不得因公司名称模糊就默认 other。优先一手来源，最多保留 5 个关键 URL。若代码有歧义写入 caveats。`,
+    ),
+    runAnalysisPart(
+      client,
+      researchSliceSchema,
+      'stock_moat_governance',
+      `${subject}。只完成 moat 与 management 两个研究模块，重点核验护城河攻击测试、治理和资本配置；最多保留 5 个关键 URL。`,
+    ),
+    runAnalysisPart(
+      client,
+      researchSliceSchema,
+      'stock_finance_risk',
+      `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。`,
+    ),
   ] as const)
 
+  const stage1Company = { ...foundation.data.company, symbol }
+  const stage1Caveats: string[] = [
+    ...foundation.data.caveats,
+    ...moatGovernance.data.caveats,
+    ...financeRisk.data.caveats,
+  ]
+  let marketQuote: MarketQuote | null = null
+  if (!(stage1Company.price > 0)) {
+    marketQuote = await fetchYahooQuote(symbol)
+    if (marketQuote) {
+      stage1Company.price = marketQuote.price
+      stage1Company.currency = marketQuote.currency || stage1Company.currency
+      stage1Company.market = marketQuote.market || stage1Company.market
+      stage1Company.priceAsOf = marketQuote.asOf
+      stage1Caveats.push(
+        `模型未取得可核验价格；现价由 Yahoo Finance 兜底，代码 ${marketQuote.yahooSymbol}，行情时间 ${marketQuote.asOf}。`,
+      )
+    } else {
+      stage1Caveats.push('模型与 Yahoo Finance 均未取得可核验价格；价格相关回报指标暂停计算。')
+    }
+  }
+
+  const tradingCurrency = stage1Company.currency.trim().toUpperCase() || 'CNY'
+  const stage1Research = [
+    ...foundation.data.research,
+    ...moatGovernance.data.research,
+    ...financeRisk.data.research,
+  ]
+  const researchBrief = stage1Research
+    .map((m) => `- ${m.id}（${m.rating}）：${m.conclusion}｜关键风险：${m.risk}`)
+    .join('\n')
+  const verifiedContext = `已核验标的身份：${stage1Company.name}（${symbol}，市场 ${stage1Company.market}，交易币种 ${tradingCurrency}，现价 ${stage1Company.price > 0 ? `${stage1Company.price} ${tradingCurrency}（截至 ${stage1Company.priceAsOf}）` : '待核验'}）。\n核心论点：${foundation.data.thesis.oneLine}\n前序研究摘要：\n${researchBrief}`
+
+  // Stage 2: 2 parallel valuation & monitoring calls (existing scenario valuation + strict FCFF DCF in parallel)
+  const [decision, strictDcfPart] = await settleAll([
+    runAnalysisPart(
+      client,
+      decisionSchema,
+      'stock_value_monitor',
+      `${subject}。\n${verifiedContext}\n只完成原有三情景 valuation、3—5 个可量化 kpis、最多 3 个 catalysts 和 review。熊/基/牛概率合计必须为 100，估值币种必须为 ${tradingCurrency}。review 必须给出未来 120 天内的 YYYY-MM-DD，优先选择最早会更新核心判断的财报、监管披露、明确催化剂或关键 KPI 日期，并简述理由；无法确认时按约 90 天季度周期安排。`,
+    ),
+    runAnalysisPart(
+      client,
+      dcfModelInputSchema,
+      'stock_strict_dcf',
+      `${subject}。\n${verifiedContext}\n请作为机构买方估值分析师，为该标的构建严格 10 年自下而上 Unlevered FCFF DCF 模型所需的可审计结构化输入参数（所有折现、终值、桥接、可转债转股判定、Reverse DCF 与敏感性矩阵均由程序确定性计算，你只提供经财报核验的准确输入参数）：
+1. 行业适用性：若为银行、保险、REITs、临床前未盈利生物医药或纯基金/ETF，设 applicable=false 并说明原因，bridge=null、scenarios=[]；否则 applicable=true。
+2. 严禁重复计算与会计口径一致：EBIT 必须严格扣除股权激励（SBC），并剔除利息收支、汇兑/公允价值变动与权益法投资收益；明确选择 leaseAccountingMode（若 EBIT 已扣现金租金选 cash_rent_in_ebit 且 operatingLeaseDebt=0；若为 IFRS 16 资本化口径选 capitalized_ifrs16 并填经营租赁负债）。
+3. 资产负债表桥接（bridge）：锚定最新经核验财报日（若为年中财报须填 stub 残期），严格剔除受限现金（单列于 restrictedCashExcluded）、扣除合理最低营运现金垫、逐项列示类债务准备金（质保/诉讼/担保/尾部风险等）、非经营性战略投资（给定合理折价）、少数股东权益经济价值（按盈利贡献/估值口径而非盲扣账面值）、表后已除权分红或已完成注销回购耗现；股本含存量 RSU/期权稀释，可转债单独填入 convertibleBonds 由引擎自动判定 ITM/OTM。
+4. 币种一致：WACC 必须与财报现金流币种一致（自下而上提供 Rf、Beta、ERP、税前 Kd、Wd 与税盾税率）；若财报币种与交易币种（${tradingCurrency}）不同，提供最新准确 fxRateToTrading。
+5. 三情景（bear/base/bull，概率合计 100）：每个情景提供严格 10 年显性预测（yearIndex 1..10）与 ROIC 约束终值参数（perpetualGrowth g 须克制且低于当地名义 GDP，ronic 须符合长期竞争稳态，避免第 10 年再投资率与 g/RONIC 严重脱节）。
+6. 最多保留 6 个关键财报/IR/行情 URL 于 sourceUrls，所有关键局限写入 caveats。`,
+    ),
+  ] as const)
+
+  const verifiedUrls = new Set<string>()
+  for (const part of [foundation, moatGovernance, financeRisk, decision, strictDcfPart]) {
+    for (const url of part.urls) verifiedUrls.add(url)
+  }
+  if (marketQuote) verifiedUrls.add(marketQuote.sourceUrl)
+
+  const strictDcf = computeStrictDcf(
+    strictDcfPart.data,
+    stage1Company.price,
+    analysisDate,
+    verifiedUrls,
+  )
+
   const report: ParsedReport = {
-    company: { ...foundation.data.company, symbol },
+    company: stage1Company,
     thesis: foundation.data.thesis,
-    research: [
-      ...foundation.data.research,
-      ...moatGovernance.data.research,
-      ...financeRisk.data.research,
-    ],
+    research: stage1Research,
     valuation: decision.data.valuation,
     kpis: decision.data.kpis,
     catalysts: decision.data.catalysts,
     review: decision.data.review,
     caveats: [
-      ...foundation.data.caveats,
-      ...moatGovernance.data.caveats,
-      ...financeRisk.data.caveats,
+      ...stage1Caveats,
       ...decision.data.caveats,
+      ...strictDcfPart.data.caveats,
     ],
   }
-  const verifiedUrls = new Set<string>()
-  for (const part of [foundation, moatGovernance, financeRisk, decision]) {
-    for (const url of part.urls) verifiedUrls.add(url)
-  }
-  let marketQuote: MarketQuote | null = null
-  if (!(report.company.price > 0)) {
-    marketQuote = await fetchYahooQuote(symbol)
-    if (marketQuote) {
-      report.company = {
-        ...report.company,
-        price: marketQuote.price,
-        currency: marketQuote.currency || report.company.currency,
-        market: marketQuote.market || report.company.market,
-        priceAsOf: marketQuote.asOf,
-      }
-      report.caveats.push(
-        `模型未取得可核验价格；现价由 Yahoo Finance 兜底，代码 ${marketQuote.yahooSymbol}，行情时间 ${marketQuote.asOf}。`,
-      )
-      verifiedUrls.add(marketQuote.sourceUrl)
-    } else {
-      report.caveats.push('模型与 Yahoo Finance 均未取得可核验价格；价格相关回报指标暂停计算。')
-    }
-  }
-  const analysis = createAnalysis(report, analysisModel, verifiedUrls, marketQuote)
+
+  const analysis = createAnalysis(report, analysisModel, verifiedUrls, marketQuote, strictDcf)
   return { analysis, sourceCount: verifiedUrls.size, model: analysisModel }
 }

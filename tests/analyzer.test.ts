@@ -7,6 +7,19 @@ const research = (id: string) => ({
   id, title: id, conclusion: '待验证', evidence: '以公开披露为准',
   risk: '收入低于阈值时复核', rating: 'uncertain', sourceUrls: [sourceUrl],
 })
+const makeDcfYears = (baseRev: number, growth: number, margin: number) =>
+  Array.from({ length: 10 }, (_, idx) => ({
+    yearIndex: idx + 1,
+    fiscalYear: `FY${2027 + idx}`,
+    revenue: Math.round(baseRev * Math.pow(1 + growth, idx + 1) * 10) / 10,
+    ebitMargin: margin,
+    taxRate: 0.25,
+    daPctRev: 0.04,
+    capexPctRev: 0.045,
+    deltaNwcPctDeltaRev: 0.02,
+    extraReinvestmentPctRev: 0,
+  }))
+
 const parts: Record<string, object> = {
   stock_foundation: {
     company: { name: 'Siemens Energy AG', symbol: 'ENR.DE', market: 'XETRA', sector: 'energy', currency: 'EUR', price: 100, priceAsOf: '2026-11-11' },
@@ -19,6 +32,76 @@ const parts: Record<string, object> = {
   stock_value_monitor: {
     valuation: { holdingYears: 3, scenarios: ['bear', 'base', 'bull'].map((id, i) => ({ id, label: id, value: 80 + i * 40, probability: i === 1 ? 50 : 25, note: '假设' })) },
     kpis: [], catalysts: [], review: { nextReviewDate: '2027-01-10', reason: '季度披露复核' }, caveats: [],
+  },
+  stock_strict_dcf: {
+    applicable: true,
+    notApplicableReason: null,
+    reportingCurrency: 'EUR',
+    tradingCurrency: 'EUR',
+    fxRateToTrading: 1,
+    fxNote: '同币种无需换算',
+    unitScale: 1_000_000,
+    unitLabel: '百万欧元',
+    methodologyNote: 'SBC 已在 EBIT 内费用化；采用现金租金口径。',
+    bridge: {
+      balanceSheetDate: '2026-09-30',
+      baseYearRevenue: 40000,
+      unrestrictedCashAndStInv: 8000,
+      restrictedCashExcluded: 500,
+      minOperatingCash: 2000,
+      cashRecognitionPct: 1,
+      cashNote: '剔除 5 亿欧元受限现金',
+      totalDebt: 3500,
+      leaseAccountingMode: 'cash_rent_in_ebit',
+      operatingLeaseDebt: 0,
+      debtNote: '现金租金口径',
+      debtLikeProvisions: [{ label: '质保与尾部风险准备', amount: 1500, note: 'Gamesa 质保准备金' }],
+      nonOperatingInvestments: [],
+      minorityInterest: { method: 'economic_ev_share', amount: 3000, profitSharePct: 0.08, note: 'SEIL 少数股东经济价值' },
+      postBsAdjustments: { declaredExDividendCash: 0, postBsBuybackCash: 0, note: '无表后除权分红' },
+      dilutedShares: {
+        basicShares: 800,
+        rsuOptionDilutionShares: 15,
+        shareUnitScale: 1_000_000,
+        shareUnitLabel: '百万股',
+        convertibleBonds: [],
+        note: '含存量 RSU 摊薄',
+      },
+    },
+    scenarios: [
+      {
+        id: 'bear',
+        label: '熊市',
+        probability: 25,
+        note: '风电修复偏慢',
+        wacc: { riskFreeRate: 0.028, beta: 1.25, equityRiskPremium: 0.055, costOfDebtPreTax: 0.04, debtWeight: 0.1, taxShieldRate: 0.25, note: 'EUR WACC' },
+        terminal: { perpetualGrowth: 0.02, ronic: 0.12, note: '保守终值' },
+        stub: null,
+        years: makeDcfYears(40000, 0.05, 0.08),
+      },
+      {
+        id: 'base',
+        label: '基准',
+        probability: 50,
+        note: '电网与燃气轮机稳健增长',
+        wacc: { riskFreeRate: 0.028, beta: 1.15, equityRiskPremium: 0.052, costOfDebtPreTax: 0.04, debtWeight: 0.1, taxShieldRate: 0.25, note: 'EUR WACC' },
+        terminal: { perpetualGrowth: 0.025, ronic: 0.16, note: '稳态终值' },
+        stub: null,
+        years: makeDcfYears(40000, 0.08, 0.12),
+      },
+      {
+        id: 'bull',
+        label: '牛市',
+        probability: 25,
+        note: '超周期利润率释放',
+        wacc: { riskFreeRate: 0.028, beta: 1.05, equityRiskPremium: 0.05, costOfDebtPreTax: 0.04, debtWeight: 0.1, taxShieldRate: 0.25, note: 'EUR WACC' },
+        terminal: { perpetualGrowth: 0.03, ronic: 0.2, note: '景气终值' },
+        stub: null,
+        years: makeDcfYears(40000, 0.11, 0.15),
+      },
+    ],
+    sourceUrls: [sourceUrl],
+    caveats: [],
   },
 }
 
@@ -70,7 +153,7 @@ describe('structured analysis responses', () => {
     return calls
   }
 
-  test('completes four modules without changing model, research or sources', async () => {
+  test('completes five modules (parallel scenario valuation + strict DCF) with gpt-6.2-sol', async () => {
     const calls = setup((body) => complete(body.text.format.name))
     const result = await analyzeSymbol('ENR.DE')
     assert.equal(result.analysis.company.symbol, 'ENR.DE')
@@ -78,20 +161,32 @@ describe('structured analysis responses', () => {
     assert.equal(result.analysis.research.length, 6)
     assert.equal(result.sourceCount, 1)
     assert.ok(result.analysis.research.every(module => module.sourceUrls[0] === sourceUrl))
-    assert.equal(calls.size, 4)
+
+    // Existing scenario valuation stays untouched
+    assert.deepEqual(result.analysis.valuation.scenarios.map((s) => s.value), [80, 120, 160])
+
+    // Parallel strict FCFF DCF computed deterministically
+    const dcf = result.analysis.valuation.strictDcf
+    assert.ok(dcf)
+    assert.equal(dcf.applicable, true)
+    assert.equal(dcf.scenarios.length, 3)
+    assert.ok(typeof dcf.expectedValue === 'number' && dcf.expectedValue > 0)
+    assert.ok(dcf.sensitivity?.rows.length === 5)
+
+    assert.equal(calls.size, 5)
     for (const [request] of calls.values()) {
-      assert.equal(request.model, 'gpt-6-sol')
+      assert.equal(request.model, 'gpt-6.2-sol')
       assert.equal(request.reasoning.effort, 'xhigh')
       assert.equal(request.max_output_tokens, 25000)
     }
   })
 
   test('only retries the truncated module with a larger budget', async () => {
-    const calls = setup((body, attempt) => body.text.format.name === 'stock_foundation' && attempt === 1
+    const calls = setup((body, attempt) => body.text.format.name === 'stock_strict_dcf' && attempt === 1
       ? incomplete() : complete(body.text.format.name))
     await analyzeSymbol('ENR.DE')
-    assert.deepEqual(calls.get('stock_foundation')?.map(call => call.max_output_tokens), [25000, 50000])
-    for (const [name, requests] of calls) if (name !== 'stock_foundation') assert.equal(requests.length, 1)
+    assert.deepEqual(calls.get('stock_strict_dcf')?.map(call => call.max_output_tokens), [25000, 50000])
+    for (const [name, requests] of calls) if (name !== 'stock_strict_dcf') assert.equal(requests.length, 1)
   })
 
   test('keeps API backoff separate from the output-budget retry', async () => {

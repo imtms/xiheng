@@ -17,6 +17,8 @@ interface ManifestTarget {
   price?: number | null
   currency?: string
   expectedValue?: number | null
+  dcfExpectedValue?: number | null
+  dcfImpliedIrr?: number | null
   nextReviewAt?: string
   reviewReason?: string
   reviewSource?: ReviewSource
@@ -39,6 +41,11 @@ interface PublishableAnalysis {
   }
   valuation?: {
     scenarios: Array<{ value: number; probability: number }>
+    strictDcf?: {
+      applicable?: boolean
+      expectedValue?: number | null
+      reverseDcf?: { impliedIrrPct?: number | null } | null
+    }
   }
   thesis?: Record<string, unknown>
   research?: Array<Record<string, unknown>>
@@ -70,6 +77,17 @@ const valuationSummary = (analysis: PublishableAnalysis) => {
   const hasValuation = scenarios.length > 0 && scenarios.every(
     (scenario) => Number.isFinite(scenario.value) && Number.isFinite(scenario.probability),
   )
+  const strictDcf = analysis.valuation?.strictDcf
+  const dcfExpectedValue = strictDcf?.applicable
+    && typeof strictDcf.expectedValue === 'number'
+    && Number.isFinite(strictDcf.expectedValue)
+    ? strictDcf.expectedValue
+    : undefined
+  const dcfImpliedIrr = strictDcf?.applicable
+    && typeof strictDcf.reverseDcf?.impliedIrrPct === 'number'
+    && Number.isFinite(strictDcf.reverseDcf.impliedIrrPct)
+    ? strictDcf.reverseDcf.impliedIrrPct
+    : undefined
   return {
     price: typeof price === 'number' && Number.isFinite(price) && price > 0
       ? price
@@ -78,6 +96,8 @@ const valuationSummary = (analysis: PublishableAnalysis) => {
     expectedValue: hasValuation
       ? scenarios.reduce((total, scenario) => total + scenario.value * (scenario.probability / 100), 0)
       : null,
+    ...(dcfExpectedValue !== undefined ? { dcfExpectedValue } : {}),
+    ...(dcfImpliedIrr !== undefined ? { dcfImpliedIrr } : {}),
   }
 }
 
@@ -164,7 +184,9 @@ export const rebuildManifestValuations = async () => {
     const summary = valuationSummary(await readAnalysis<PublishableAnalysis>(target.symbol))
     if (target.price !== summary.price
       || target.currency !== summary.currency
-      || target.expectedValue !== summary.expectedValue) changed += 1
+      || target.expectedValue !== summary.expectedValue
+      || target.dcfExpectedValue !== summary.dcfExpectedValue
+      || target.dcfImpliedIrr !== summary.dcfImpliedIrr) changed += 1
     targets.push({ ...target, ...summary })
   }
 
