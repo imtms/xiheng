@@ -205,8 +205,8 @@ describe('structured analysis responses', () => {
 
   const setup = (respond: (body: RequestBody, attempt: number) => object) => {
     const originalTimeout = globalThis.setTimeout
-    spyOn(globalThis, 'setTimeout').mockImplementation(((callback, _ms, ...args) =>
-      originalTimeout(callback, 1, ...args)) as typeof setTimeout)
+    spyOn(globalThis, 'setTimeout').mockImplementation(((callback, ms, ...args) =>
+      originalTimeout(callback, typeof ms === 'number' && ms <= 125_000 ? 1 : ms, ...args)) as typeof setTimeout)
 
     const calls = new Map<string, RequestBody[]>()
     spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {

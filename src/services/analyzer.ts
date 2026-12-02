@@ -410,6 +410,9 @@ const retryDelayFor = (error: unknown, attempt: number) => {
   return Math.max(base, retryAfterMs) + jitter
 }
 
+const streamIdleTimeoutMs = 240_000
+const streamHardTimeoutMs = 15 * 60_000
+
 const runAnalysisPart = async <Schema extends z.ZodType>(
   client: OpenAI,
   schema: Schema,
@@ -422,20 +425,41 @@ const runAnalysisPart = async <Schema extends z.ZodType>(
   let tokenAttempt = 0
   let apiAttempt = 0
   for (;;) {
+    const partStartedAt = Date.now()
+    const controller = new AbortController()
+    let abortReason = ''
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        abortReason = 'stream_idle_timeout'
+        controller.abort()
+      }, streamIdleTimeoutMs)
+    }
+    const hardTimer = setTimeout(() => {
+      abortReason = 'stream_hard_timeout'
+      controller.abort()
+    }, streamHardTimeoutMs)
+    resetIdleTimer()
+
     try {
-      const stream = client.responses.stream({
-        model: analysisModel,
-        store: false,
-        reasoning: { effort: analysisReasoningEffort },
-        instructions: systemInstructions,
-        input,
-        tools: [{ type: 'web_search', search_context_size: 'low' }],
-        tool_choice: 'auto',
-        include: ['web_search_call.action.sources'],
-        text: { format: zodTextFormat(schema, name) },
-        max_output_tokens: outputTokenLimits[tokenAttempt],
-      })
+      const stream = client.responses.stream(
+        {
+          model: analysisModel,
+          store: false,
+          reasoning: { effort: analysisReasoningEffort },
+          instructions: systemInstructions,
+          input,
+          tools: [{ type: 'web_search', search_context_size: 'low' }],
+          tool_choice: 'auto',
+          include: ['web_search_call.action.sources'],
+          text: { format: zodTextFormat(schema, name) },
+          max_output_tokens: outputTokenLimits[tokenAttempt],
+        },
+        { signal: controller.signal },
+      )
       stream.on('error', () => {})
+      stream.on('event', resetIdleTimer)
       const result = await stream.finalResponse()
       const refusal = result.output.some((item) => item.type === 'message'
         && item.content.some((content) => content.type === 'refusal'))
@@ -465,21 +489,29 @@ const runAnalysisPart = async <Schema extends z.ZodType>(
         })
         throw new Error(`${label}未生成完整结构化结果（${result.error?.code || result.incomplete_details?.reason || result.status || 'empty_output'}），请稍后重试。`)
       }
+      const urls = extractToolUrls(result.output)
+      console.info(
+        `[analyze] part ${name} done in ${((Date.now() - partStartedAt) / 1000).toFixed(1)}s (urls=${urls.size})`,
+      )
       return {
         data: result.output_parsed as z.infer<Schema>,
-        urls: extractToolUrls(result.output),
+        urls,
       }
     } catch (error) {
       if (isSchemaValidationError(error)) {
         throw new Error(`${label}返回的内容未通过结构校验，请重新分析。`, { cause: error })
       }
+      const retryable = Boolean(abortReason) || isRetryableApiError(error)
       const delay = retryDelayFor(error, apiAttempt)
-      if (delay === undefined || !isRetryableApiError(error)) throw error
+      if (delay === undefined || !retryable) throw error
       console.warn(
-        `${name} received ${apiErrorLabel(error)}; retrying ${apiAttempt + 2}/${retryDelaysMs.length + 1} in ${(delay / 1000).toFixed(1)}s`,
+        `${name} received ${abortReason || apiErrorLabel(error)}; retrying ${apiAttempt + 2}/${retryDelaysMs.length + 1} in ${(delay / 1000).toFixed(1)}s`,
       )
       apiAttempt += 1
       await sleep(delay)
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer)
+      clearTimeout(hardTimer)
     }
   }
 }
@@ -621,6 +653,7 @@ export const analyzeSymbol = async (rawSymbol: string) => {
       dcfModelInputSchema,
       'stock_strict_dcf',
       `${subject}。\n${verifiedContext}\n请作为机构买方估值分析师，提供严格 10 年自下而上 Unlevered FCFF DCF 的可审计输入参数（所有折现、终值、桥接、可转债转股、Reverse DCF 与敏感性矩阵均由程序计算）：
+0. 效率硬约束：最多执行 3—4 次精准 web_search 获取最新财报核心财务与资产负债表数据后即停止搜索并直接输出 JSON；未披露细项按稳健基准估算并在 caveats 注明；所有 note 字段限 1 句（≤35 字），禁止长篇叙述。
 1. 行业适用性：银行/保险/REITs/临床前未盈利医药/ETF 设 applicable=false 并说明原因，bridge=null、scenarios=[]；否则 applicable=true。
 2. 会计口径一致：EBIT 严格扣除 SBC 且剔除非经常/利息/投资收益；明确 leaseAccountingMode（cash_rent_in_ebit 时 operatingLeaseDebt=0；capitalized_ifrs16 时填经营租赁负债）。
 3. 资产负债表桥接（bridge）：锚定最新财报日（balanceSheetDate）；剔除受限现金（restrictedCashExcluded）；设最低营运现金垫与现金折算率；逐项列示类债务准备金、非经营战略投资（含折价）、少数股东经济价值、表后已除权分红/回购耗现；股本含 RSU/期权稀释，可转债填入 convertibleBonds 由程序判定 ITM/OTM。
