@@ -7,18 +7,8 @@ const research = (id: string) => ({
   id, title: id, conclusion: '待验证', evidence: '以公开披露为准',
   risk: '收入低于阈值时复核', rating: 'uncertain', sourceUrls: [sourceUrl],
 })
-const makeDcfYears = (baseRev: number, growth: number, margin: number) =>
-  Array.from({ length: 10 }, (_, idx) => ({
-    yearIndex: idx + 1,
-    fiscalYear: `FY${2027 + idx}`,
-    revenue: Math.round(baseRev * Math.pow(1 + growth, idx + 1) * 10) / 10,
-    ebitMargin: margin,
-    taxRate: 0.25,
-    daPctRev: 0.04,
-    capexPctRev: 0.045,
-    deltaNwcPctDeltaRev: 0.02,
-    extraReinvestmentPctRev: 0,
-  }))
+const makeRevs = (baseRev: number, growth: number) =>
+  Array.from({ length: 10 }, (_, idx) => Math.round(baseRev * Math.pow(1 + growth, idx + 1) * 10) / 10)
 
 const parts: Record<string, object> = {
   stock_foundation: {
@@ -57,16 +47,19 @@ const parts: Record<string, object> = {
       debtNote: '现金租金口径',
       debtLikeProvisions: [{ label: '质保与尾部风险准备', amount: 1500, note: 'Gamesa 质保准备金' }],
       nonOperatingInvestments: [],
-      minorityInterest: { method: 'economic_ev_share', amount: 3000, profitSharePct: 0.08, note: 'SEIL 少数股东经济价值' },
-      postBsAdjustments: { declaredExDividendCash: 0, postBsBuybackCash: 0, note: '无表后除权分红' },
-      dilutedShares: {
-        basicShares: 800,
-        rsuOptionDilutionShares: 15,
-        shareUnitScale: 1_000_000,
-        shareUnitLabel: '百万股',
-        convertibleBonds: [],
-        note: '含存量 RSU 摊薄',
-      },
+      minorityMethod: 'economic_ev_share',
+      minorityAmount: 3000,
+      minorityProfitSharePct: 0.08,
+      minorityNote: 'SEIL 少数股东经济价值',
+      declaredExDividendCash: 0,
+      postBsBuybackCash: 0,
+      postBsNote: '无表后除权分红',
+      basicShares: 800,
+      rsuOptionDilutionShares: 15,
+      shareUnitScale: 1_000_000,
+      shareUnitLabel: '百万股',
+      convertibleBonds: [],
+      sharesNote: '含存量 RSU 摊薄',
     },
     scenarios: [
       {
@@ -74,30 +67,87 @@ const parts: Record<string, object> = {
         label: '熊市',
         probability: 25,
         note: '风电修复偏慢',
-        wacc: { riskFreeRate: 0.028, beta: 1.25, equityRiskPremium: 0.055, costOfDebtPreTax: 0.04, debtWeight: 0.1, taxShieldRate: 0.25, note: 'EUR WACC' },
-        terminal: { perpetualGrowth: 0.02, ronic: 0.12, note: '保守终值' },
-        stub: null,
-        years: makeDcfYears(40000, 0.05, 0.08),
+        riskFreeRate: 0.028,
+        beta: 1.25,
+        equityRiskPremium: 0.055,
+        costOfDebtPreTax: 0.04,
+        debtWeight: 0.1,
+        taxShieldRate: 0.25,
+        waccNote: 'EUR WACC',
+        perpetualGrowth: 0.02,
+        ronic: 0.12,
+        terminalNote: '保守终值',
+        stubLabel: '',
+        stubFractionOfYear: 0,
+        stubRevenue: 0,
+        stubEbit: 0,
+        stubCapex: 0,
+        firstFiscalYear: 2027,
+        revenues10Y: makeRevs(40000, 0.05),
+        ebitMargins10Y: Array(10).fill(0.08),
+        capexPctRevs10Y: Array(10).fill(0.045),
+        taxRate: 0.25,
+        daPctRev: 0.04,
+        deltaNwcPctDeltaRev: 0.02,
+        extraReinvestmentPctRev: 0,
       },
       {
         id: 'base',
         label: '基准',
         probability: 50,
         note: '电网与燃气轮机稳健增长',
-        wacc: { riskFreeRate: 0.028, beta: 1.15, equityRiskPremium: 0.052, costOfDebtPreTax: 0.04, debtWeight: 0.1, taxShieldRate: 0.25, note: 'EUR WACC' },
-        terminal: { perpetualGrowth: 0.025, ronic: 0.16, note: '稳态终值' },
-        stub: null,
-        years: makeDcfYears(40000, 0.08, 0.12),
+        riskFreeRate: 0.028,
+        beta: 1.15,
+        equityRiskPremium: 0.052,
+        costOfDebtPreTax: 0.04,
+        debtWeight: 0.1,
+        taxShieldRate: 0.25,
+        waccNote: 'EUR WACC',
+        perpetualGrowth: 0.025,
+        ronic: 0.16,
+        terminalNote: '稳态终值',
+        stubLabel: '',
+        stubFractionOfYear: 0,
+        stubRevenue: 0,
+        stubEbit: 0,
+        stubCapex: 0,
+        firstFiscalYear: 2027,
+        revenues10Y: makeRevs(40000, 0.08),
+        ebitMargins10Y: Array(10).fill(0.12),
+        capexPctRevs10Y: Array(10).fill(0.045),
+        taxRate: 0.25,
+        daPctRev: 0.04,
+        deltaNwcPctDeltaRev: 0.02,
+        extraReinvestmentPctRev: 0,
       },
       {
         id: 'bull',
         label: '牛市',
         probability: 25,
         note: '超周期利润率释放',
-        wacc: { riskFreeRate: 0.028, beta: 1.05, equityRiskPremium: 0.05, costOfDebtPreTax: 0.04, debtWeight: 0.1, taxShieldRate: 0.25, note: 'EUR WACC' },
-        terminal: { perpetualGrowth: 0.03, ronic: 0.2, note: '景气终值' },
-        stub: null,
-        years: makeDcfYears(40000, 0.11, 0.15),
+        riskFreeRate: 0.028,
+        beta: 1.05,
+        equityRiskPremium: 0.05,
+        costOfDebtPreTax: 0.04,
+        debtWeight: 0.1,
+        taxShieldRate: 0.25,
+        waccNote: 'EUR WACC',
+        perpetualGrowth: 0.03,
+        ronic: 0.2,
+        terminalNote: '景气终值',
+        stubLabel: '',
+        stubFractionOfYear: 0,
+        stubRevenue: 0,
+        stubEbit: 0,
+        stubCapex: 0,
+        firstFiscalYear: 2027,
+        revenues10Y: makeRevs(40000, 0.11),
+        ebitMargins10Y: Array(10).fill(0.15),
+        capexPctRevs10Y: Array(10).fill(0.045),
+        taxRate: 0.25,
+        daPctRev: 0.04,
+        deltaNwcPctDeltaRev: 0.02,
+        extraReinvestmentPctRev: 0,
       },
     ],
     sourceUrls: [sourceUrl],
@@ -110,6 +160,7 @@ interface RequestBody {
   max_output_tokens: number
   model: string
   reasoning: { effort: string }
+  stream?: boolean
 }
 
 const complete = (name: string) => ({
@@ -125,6 +176,20 @@ const incomplete = (reason = 'max_output_tokens') => ({
   usage: { output_tokens: 25000, output_tokens_details: { reasoning_tokens: 25000 } },
 })
 
+const toSseResponse = (payload: Record<string, unknown>) => {
+  const terminalEvent = payload.status === 'incomplete' ? 'response.incomplete' : 'response.completed'
+  const body = [
+    'event: response.created',
+    `data: ${JSON.stringify({ type: 'response.created', sequence_number: 0, response: { ...payload, status: 'in_progress', output: [] } })}`,
+    '',
+    `event: ${terminalEvent}`,
+    `data: ${JSON.stringify({ type: terminalEvent, sequence_number: 1, response: payload })}`,
+    '',
+    '',
+  ].join('\n')
+  return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+}
+
 describe('structured analysis responses', () => {
   const oldKey = process.env.OPENAI_API_KEY
   const oldUrl = process.env.OPENAI_BASE_URL
@@ -139,6 +204,10 @@ describe('structured analysis responses', () => {
   afterEach(() => mock.restore())
 
   const setup = (respond: (body: RequestBody, attempt: number) => object) => {
+    const originalTimeout = globalThis.setTimeout
+    spyOn(globalThis, 'setTimeout').mockImplementation(((callback, _ms, ...args) =>
+      originalTimeout(callback, 1, ...args)) as typeof setTimeout)
+
     const calls = new Map<string, RequestBody[]>()
     spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(init?.body as string) as RequestBody
@@ -147,13 +216,12 @@ describe('structured analysis responses', () => {
       history.push(body)
       calls.set(name, history)
       const result = respond(body, history.length)
-      return result instanceof Response ? result
-        : new Response(JSON.stringify(result), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      return result instanceof Response ? result : toSseResponse(result as Record<string, unknown>)
     })
     return calls
   }
 
-  test('completes five modules (parallel scenario valuation + strict DCF) with gpt-6.2-sol', async () => {
+  test('completes five streaming modules (parallel scenario valuation + strict DCF) with gpt-6.2-sol', async () => {
     const calls = setup((body) => complete(body.text.format.name))
     const result = await analyzeSymbol('ENR.DE')
     assert.equal(result.analysis.company.symbol, 'ENR.DE')
@@ -162,10 +230,8 @@ describe('structured analysis responses', () => {
     assert.equal(result.sourceCount, 1)
     assert.ok(result.analysis.research.every(module => module.sourceUrls[0] === sourceUrl))
 
-    // Existing scenario valuation stays untouched
     assert.deepEqual(result.analysis.valuation.scenarios.map((s) => s.value), [80, 120, 160])
 
-    // Parallel strict FCFF DCF computed deterministically
     const dcf = result.analysis.valuation.strictDcf
     assert.ok(dcf)
     assert.equal(dcf.applicable, true)
@@ -178,6 +244,7 @@ describe('structured analysis responses', () => {
       assert.equal(request.model, 'gpt-6.2-sol')
       assert.equal(request.reasoning.effort, 'xhigh')
       assert.equal(request.max_output_tokens, 25000)
+      assert.equal(request.stream, true)
     }
   })
 
@@ -190,9 +257,6 @@ describe('structured analysis responses', () => {
   })
 
   test('keeps API backoff separate from the output-budget retry', async () => {
-    const originalTimeout = globalThis.setTimeout
-    spyOn(globalThis, 'setTimeout').mockImplementation(((callback, milliseconds, ...args) =>
-      originalTimeout(callback, milliseconds === 5000 ? 1 : milliseconds, ...args)) as typeof setTimeout)
     const calls = setup((body, attempt) => {
       if (body.text.format.name !== 'stock_foundation') return complete(body.text.format.name)
       if (attempt === 1) return new Response(JSON.stringify({ error: { message: 'Rate limited', type: 'rate_limit_error' } }), { status: 429 })

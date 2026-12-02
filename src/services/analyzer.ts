@@ -112,7 +112,8 @@ const decisionSchema = reportSchema.pick({
 })
 
 const today = () => new Date().toISOString().slice(0, 10)
-const retryDelaysMs = [5_000, 15_000, 30_000, 60_000, 120_000]
+// Cooldown-aware backoff for upstream 502/503/429 (covers ~60s proxy account cooldown without burning attempts).
+const retryDelaysMs = [15_000, 35_000, 65_000, 95_000]
 // Responses counts reasoning tokens as output, even before any JSON is emitted.
 const outputTokenLimits = [25_000, 50_000] as const
 const analysisPartLabels: Record<string, string> = {
@@ -384,18 +385,45 @@ const systemInstructions = `你是一名谨慎、可审计的公开股票研究�
 
 严格只返回当前调用指定的研究模块。模块定义为：business 业务拆解，industry 行业竞争，moat 护城河，management 管理治理，financials 财务验证，risk 风险反方。每个字段最多 1 句，输出使用简洁中文。`
 
+const isSchemaValidationError = (error: unknown) => {
+  if (error instanceof SyntaxError || error instanceof z.ZodError) return true
+  if (error && typeof error === 'object') {
+    const cause = 'cause' in error ? error.cause : null
+    if (cause instanceof SyntaxError || cause instanceof z.ZodError) return true
+    const message = 'message' in error && typeof error.message === 'string' ? error.message : ''
+    if (/JSON Parse error|Unexpected token|Expected .* in JSON/i.test(message)) return true
+  }
+  return false
+}
+
+const retryDelayFor = (error: unknown, attempt: number) => {
+  const base = retryDelaysMs[attempt]
+  if (base === undefined) return undefined
+  let retryAfterMs = 0
+  if (error && typeof error === 'object' && 'headers' in error && error.headers) {
+    const headers = error.headers as { get?: (name: string) => string | null }
+    const raw = typeof headers.get === 'function' ? headers.get('retry-after') : null
+    const seconds = raw ? Number(raw) : NaN
+    if (Number.isFinite(seconds) && seconds > 0) retryAfterMs = Math.min(seconds * 1000, 120_000)
+  }
+  const jitter = Math.floor(Math.random() * 2_500)
+  return Math.max(base, retryAfterMs) + jitter
+}
+
 const runAnalysisPart = async <Schema extends z.ZodType>(
   client: OpenAI,
   schema: Schema,
   name: string,
   input: string,
+  staggerMs = 0,
 ) => {
   const label = analysisPartLabels[name] || name
+  if (staggerMs > 0) await sleep(staggerMs)
   let tokenAttempt = 0
   let apiAttempt = 0
   for (;;) {
     try {
-      const result = await client.responses.parse({
+      const stream = client.responses.stream({
         model: analysisModel,
         store: false,
         reasoning: { effort: analysisReasoningEffort },
@@ -407,6 +435,8 @@ const runAnalysisPart = async <Schema extends z.ZodType>(
         text: { format: zodTextFormat(schema, name) },
         max_output_tokens: outputTokenLimits[tokenAttempt],
       })
+      stream.on('error', () => {})
+      const result = await stream.finalResponse()
       const refusal = result.output.some((item) => item.type === 'message'
         && item.content.some((content) => content.type === 'refusal'))
       if (refusal || result.incomplete_details?.reason === 'content_filter') {
@@ -440,13 +470,13 @@ const runAnalysisPart = async <Schema extends z.ZodType>(
         urls: extractToolUrls(result.output),
       }
     } catch (error) {
-      if (error instanceof SyntaxError || error instanceof z.ZodError) {
+      if (isSchemaValidationError(error)) {
         throw new Error(`${label}返回的内容未通过结构校验，请重新分析。`, { cause: error })
       }
-      const delay = retryDelaysMs[apiAttempt]
+      const delay = retryDelayFor(error, apiAttempt)
       if (delay === undefined || !isRetryableApiError(error)) throw error
       console.warn(
-        `${name} received ${apiErrorLabel(error)}; retrying ${apiAttempt + 2}/${retryDelaysMs.length + 1} in ${delay / 1000}s`,
+        `${name} received ${apiErrorLabel(error)}; retrying ${apiAttempt + 2}/${retryDelaysMs.length + 1} in ${(delay / 1000).toFixed(1)}s`,
       )
       apiAttempt += 1
       await sleep(delay)
@@ -462,7 +492,7 @@ const createOpenAIClient = () => {
   return new OpenAI({
     apiKey: process.env.OPENAI_API_KEY,
     maxRetries: 0,
-    timeout: 15 * 60_000,
+    timeout: 6 * 60_000,
     ...(baseURL ? { baseURL } : {}),
   })
 }
@@ -511,31 +541,38 @@ export const analyzeRiskModule = async (rawSymbol: string) => {
 export const analyzeSymbol = async (rawSymbol: string) => {
   const symbol = requireValidSymbol(rawSymbol)
   const client = createOpenAIClient()
+  const startedAt = Date.now()
+  console.info(`[analyze] start ${symbol} (${analysisModel})`)
 
   const analysisDate = today()
   const subject = `截至 ${analysisDate}，证券代码 ${symbol}`
 
-  // Stage 1: 3 parallel fundamental research calls
+  // Stage 1: 3 parallel fundamental research calls (staggered slightly to avoid gateway burst)
   const [foundation, moatGovernance, financeRisk] = await settleAll([
     runAnalysisPart(
       client,
       foundationSchema,
       'stock_foundation',
       `${subject}。确认证券身份并只完成 company、thesis、business 与 industry 两个研究模块。company.sector 按主要收入与核心业务选择标准板块，不得因公司名称模糊就默认 other。优先一手来源，最多保留 5 个关键 URL。若代码有歧义写入 caveats。`,
+      0,
     ),
     runAnalysisPart(
       client,
       researchSliceSchema,
       'stock_moat_governance',
       `${subject}。只完成 moat 与 management 两个研究模块，重点核验护城河攻击测试、治理和资本配置；最多保留 5 个关键 URL。`,
+      800,
     ),
     runAnalysisPart(
       client,
       researchSliceSchema,
       'stock_finance_risk',
       `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。`,
+      1600,
     ),
   ] as const)
+
+  console.info(`[analyze] stage1 done ${symbol} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`)
 
   const stage1Company = { ...foundation.data.company, symbol }
   const stage1Caveats: string[] = [
@@ -577,20 +614,24 @@ export const analyzeSymbol = async (rawSymbol: string) => {
       decisionSchema,
       'stock_value_monitor',
       `${subject}。\n${verifiedContext}\n只完成原有三情景 valuation、3—5 个可量化 kpis、最多 3 个 catalysts 和 review。熊/基/牛概率合计必须为 100，估值币种必须为 ${tradingCurrency}。review 必须给出未来 120 天内的 YYYY-MM-DD，优先选择最早会更新核心判断的财报、监管披露、明确催化剂或关键 KPI 日期，并简述理由；无法确认时按约 90 天季度周期安排。`,
+      0,
     ),
     runAnalysisPart(
       client,
       dcfModelInputSchema,
       'stock_strict_dcf',
-      `${subject}。\n${verifiedContext}\n请作为机构买方估值分析师，为该标的构建严格 10 年自下而上 Unlevered FCFF DCF 模型所需的可审计结构化输入参数（所有折现、终值、桥接、可转债转股判定、Reverse DCF 与敏感性矩阵均由程序确定性计算，你只提供经财报核验的准确输入参数）：
-1. 行业适用性：若为银行、保险、REITs、临床前未盈利生物医药或纯基金/ETF，设 applicable=false 并说明原因，bridge=null、scenarios=[]；否则 applicable=true。
-2. 严禁重复计算与会计口径一致：EBIT 必须严格扣除股权激励（SBC），并剔除利息收支、汇兑/公允价值变动与权益法投资收益；明确选择 leaseAccountingMode（若 EBIT 已扣现金租金选 cash_rent_in_ebit 且 operatingLeaseDebt=0；若为 IFRS 16 资本化口径选 capitalized_ifrs16 并填经营租赁负债）。
-3. 资产负债表桥接（bridge）：锚定最新经核验财报日（若为年中财报须填 stub 残期），严格剔除受限现金（单列于 restrictedCashExcluded）、扣除合理最低营运现金垫、逐项列示类债务准备金（质保/诉讼/担保/尾部风险等）、非经营性战略投资（给定合理折价）、少数股东权益经济价值（按盈利贡献/估值口径而非盲扣账面值）、表后已除权分红或已完成注销回购耗现；股本含存量 RSU/期权稀释，可转债单独填入 convertibleBonds 由引擎自动判定 ITM/OTM。
-4. 币种一致：WACC 必须与财报现金流币种一致（自下而上提供 Rf、Beta、ERP、税前 Kd、Wd 与税盾税率）；若财报币种与交易币种（${tradingCurrency}）不同，提供最新准确 fxRateToTrading。
-5. 三情景（bear/base/bull，概率合计 100）：每个情景提供严格 10 年显性预测（yearIndex 1..10）与 ROIC 约束终值参数（perpetualGrowth g 须克制且低于当地名义 GDP，ronic 须符合长期竞争稳态，避免第 10 年再投资率与 g/RONIC 严重脱节）。
-6. 最多保留 6 个关键财报/IR/行情 URL 于 sourceUrls，所有关键局限写入 caveats。`,
+      `${subject}。\n${verifiedContext}\n请作为机构买方估值分析师，提供严格 10 年自下而上 Unlevered FCFF DCF 的可审计输入参数（所有折现、终值、桥接、可转债转股、Reverse DCF 与敏感性矩阵均由程序计算）：
+1. 行业适用性：银行/保险/REITs/临床前未盈利医药/ETF 设 applicable=false 并说明原因，bridge=null、scenarios=[]；否则 applicable=true。
+2. 会计口径一致：EBIT 严格扣除 SBC 且剔除非经常/利息/投资收益；明确 leaseAccountingMode（cash_rent_in_ebit 时 operatingLeaseDebt=0；capitalized_ifrs16 时填经营租赁负债）。
+3. 资产负债表桥接（bridge）：锚定最新财报日（balanceSheetDate）；剔除受限现金（restrictedCashExcluded）；设最低营运现金垫与现金折算率；逐项列示类债务准备金、非经营战略投资（含折价）、少数股东经济价值、表后已除权分红/回购耗现；股本含 RSU/期权稀释，可转债填入 convertibleBonds 由程序判定 ITM/OTM。
+4. 币种一致：WACC（小数，如 0.042）须与财报现金流币种一致；若与交易币种（${tradingCurrency}）不同提供最新 fxRateToTrading，同币种填 1。
+5. 三情景（bear/base/bull，概率合计 100）：每情景填 firstFiscalYear 及长度严格为 10 的数组 revenues10Y（财报单位）、ebitMargins10Y（小数）、capexPctRevs10Y（小数），加上稳态小数比率 taxRate、daPctRev、deltaNwcPctDeltaRev、extraReinvestmentPctRev，及永续参数 perpetualGrowth（低于当地名义 GDP）与 ronic；若以年中财报为起点填 stubFractionOfYear（0.25/0.5 等）及 stub 数值，年报起点填 0。
+6. 最多保留 6 个关键财报/IR URL 于 sourceUrls，局限写入 caveats。`,
+      1000,
     ),
   ] as const)
+
+  console.info(`[analyze] done ${symbol} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`)
 
   const verifiedUrls = new Set<string>()
   for (const part of [foundation, moatGovernance, financeRisk, decision, strictDcfPart]) {

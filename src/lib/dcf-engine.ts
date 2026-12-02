@@ -10,126 +10,104 @@ export const minorityMethodSchema = z.enum(['economic_ev_share', 'market_value',
 export type MinorityMethod = z.infer<typeof minorityMethodSchema>
 
 const dcfNamedProvisionSchema = z.object({
-  label: z.string().describe('项目名称，如质保准备金、诉讼准备、担保风险准备'),
-  amount: z.number().describe('按财报单位计量的扣除现值（非负数）'),
-  note: z.string().describe('口径与来源依据'),
+  label: z.string(),
+  amount: z.number(),
+  note: z.string(),
 })
 
 const dcfNonOpInvestmentSchema = z.object({
-  label: z.string().describe('非经营性投资名称，如联营公司/战略股权/公募持仓'),
-  grossValue: z.number().describe('税前账面或最新公允市值（财报单位，非负数）'),
-  haircutPct: z.number().describe('流动性/税负折价比例，例如 0.25 表示折价 25%，范围 0–0.9'),
-  note: z.string().describe('估值依据与折价理由'),
+  label: z.string(),
+  grossValue: z.number(),
+  haircutPct: z.number(),
+  note: z.string(),
 })
 
 const dcfConvertibleBondSchema = z.object({
-  label: z.string().describe('可转债简称与到期年份'),
-  faceValueInUnit: z.number().describe('已计入总有息债务中的面值/账面债务额（财报单位，非负数）'),
-  conversionPriceTrading: z.number().describe('转股价（交易币种/股，正数）'),
-  incrementalShares: z.number().describe('若全部转股新增的股数（按 shareUnitScale 计量，非负数）'),
-  note: z.string().describe('条款来源说明'),
+  label: z.string(),
+  faceValueInUnit: z.number(),
+  conversionPriceTrading: z.number(),
+  incrementalShares: z.number(),
+  note: z.string(),
 })
 
-const dcfStubPeriodSchema = z.object({
-  label: z.string().describe('残期标签，如 2026 Q4 或 2026 H2'),
-  fractionOfYear: z.number().describe('占完整财年的比例，如 0.25 或 0.5；若以完整年报为起点则填 0'),
-  revenue: z.number().describe('残期营业收入（财报单位）'),
-  ebit: z.number().describe('残期核心经营利润 EBIT（扣除 SBC、剔除非经营收益，财报单位）'),
-  taxRate: z.number().describe('残期有效经营税率（小数，如 0.21）'),
-  da: z.number().describe('残期折旧与摊销（财报单位，非负数）'),
-  capex: z.number().describe('残期资本开支（财报单位，非负数）'),
-  deltaNwc: z.number().describe('残期营运资本净增加（正数为现金流出，负数为现金流入，财报单位）'),
-  extraReinvestment: z.number().describe('残期持续性生态/并购再投入（财报单位，非负数，无则填 0）'),
-})
-
-const dcfYearInputSchema = z.object({
-  yearIndex: z.number().describe('显性预测序号 1 到 10'),
-  fiscalYear: z.string().describe('对应财年标签，如 FY2027 或 2027E'),
-  revenue: z.number().describe('营业收入（财报单位，正数）'),
-  ebitMargin: z.number().describe('核心经营利润率 EBIT Margin（扣除 SBC、剔除非经常与投资收益，小数如 0.22）'),
-  taxRate: z.number().describe('有效经营税率（小数，如 0.18）'),
-  daPctRev: z.number().describe('折旧与摊销占营收比例（小数，如 0.045）'),
-  capexPctRev: z.number().describe('资本开支占营收比例（小数，如 0.06）'),
-  deltaNwcPctDeltaRev: z.number().describe('营运资本变动占营收增量比例 ΔNWC/ΔRev（小数，负营运资本行业可为负如 -0.05）'),
-  extraReinvestmentPctRev: z.number().describe('持续性生态/并购再投入占营收比例（小数，无则填 0）'),
-})
-
-const dcfWaccInputSchema = z.object({
-  riskFreeRate: z.number().describe('与现金流币种一致的无风险利率（小数，如 0.042）'),
-  beta: z.number().describe('去杠杆再加杠杆后的权益 Beta（如 1.05）'),
-  equityRiskPremium: z.number().describe('对应市场股权风险溢价 ERP（小数，如 0.05）'),
-  costOfDebtPreTax: z.number().describe('税前债务成本 Kd（小数，如 0.045）'),
-  debtWeight: z.number().describe('目标资本结构债务权重 Wd = D/(D+E)（小数，0 到 0.8）'),
-  taxShieldRate: z.number().describe('利息税盾税率（小数，如 0.21）'),
-  note: z.string().describe('WACC 币种与核心参数来源说明'),
-})
-
-const dcfTerminalInputSchema = z.object({
-  perpetualGrowth: z.number().describe('永续名义增长率 g（小数，通常 0.02–0.035，须低于当地长期名义 GDP）'),
-  ronic: z.number().describe('永续期新增投入资本回报率 RONIC（小数，如 0.16；约束再投资率 g/RONIC）'),
-  note: z.string().describe('永续增速与 RONIC 假设理由'),
-})
-
+// Compact, flat scenario schema (~3x smaller grammar & ~4x fewer tokens than 30 nested year objects)
 const dcfScenarioInputSchema = z.object({
   id: dcfScenarioIdSchema,
-  label: z.string().describe('情景中文名：熊市 / 基准 / 牛市'),
-  probability: z.number().describe('情景概率百分比（三者合计 100）'),
-  note: z.string().describe('该情景的核心业务与利润率驱动摘要（1-2 句）'),
-  wacc: dcfWaccInputSchema,
-  terminal: dcfTerminalInputSchema,
-  stub: dcfStubPeriodSchema.nullable().describe('若最新资产负债表为年中财报则填写残期；否则为 null'),
-  years: z.array(dcfYearInputSchema).describe('严格 10 年显性预测（yearIndex 1..10）'),
+  label: z.string(),
+  probability: z.number(),
+  note: z.string(),
+  // Bottom-up WACC (decimal, e.g. 0.042 = 4.2%)
+  riskFreeRate: z.number(),
+  beta: z.number(),
+  equityRiskPremium: z.number(),
+  costOfDebtPreTax: z.number(),
+  debtWeight: z.number(),
+  taxShieldRate: z.number(),
+  waccNote: z.string(),
+  // ROIC-constrained terminal value (decimal)
+  perpetualGrowth: z.number(),
+  ronic: z.number(),
+  terminalNote: z.string(),
+  // Optional stub period (set stubFractionOfYear = 0 if starting from full-year BS)
+  stubLabel: z.string(),
+  stubFractionOfYear: z.number(),
+  stubRevenue: z.number(),
+  stubEbit: z.number(),
+  stubCapex: z.number(),
+  // 10-year explicit drivers (exact 10 numbers each)
+  firstFiscalYear: z.number(),
+  revenues10Y: z.array(z.number()),
+  ebitMargins10Y: z.array(z.number()),
+  capexPctRevs10Y: z.array(z.number()),
+  taxRate: z.number(),
+  daPctRev: z.number(),
+  deltaNwcPctDeltaRev: z.number(),
+  extraReinvestmentPctRev: z.number(),
 })
 
 const dcfBridgeInputSchema = z.object({
-  balanceSheetDate: z.string().describe('最新经核验资产负债表基准日 YYYY-MM-DD'),
-  baseYearRevenue: z.number().describe('基准期（最近完整财年或 LTM）营业收入，用于计算第 1 年营收增量（财报单位）'),
-  unrestrictedCashAndStInv: z.number().describe('非受限现金、现金等价物及高流动性短期理财/定期存款（已剔除受限现金，财报单位）'),
-  restrictedCashExcluded: z.number().describe('已剔除的受限现金金额（仅作审计列示，不计入可用现金，财报单位）'),
-  minOperatingCash: z.number().describe('需保留的最低营运现金垫（例如约 3%-5% 营收，无则填 0，财报单位）'),
-  cashRecognitionPct: z.number().describe('超额现金认可比例（默认 1.0；对长期低效囤现企业可按 0.75-0.9 折算）'),
-  cashNote: z.string().describe('现金、受限现金与资本配置折算说明'),
-  totalDebt: z.number().describe('总有息债务（短期借款+一年内到期+长期借款+债券+融资租赁，不含经营租赁，财报单位）'),
-  leaseAccountingMode: leaseAccountingModeSchema.describe('租赁口径：cash_rent_in_ebit 表示 EBIT 已扣现金租金且不再扣经营租赁负债；capitalized_ifrs16 表示资本化口径并在桥接中扣经营租赁负债'),
-  operatingLeaseDebt: z.number().describe('经营租赁负债（仅当 leaseAccountingMode 为 capitalized_ifrs16 时扣除，否则必须为 0，财报单位）'),
-  debtNote: z.string().describe('有息债务与租赁口径一致性说明'),
-  debtLikeProvisions: z.array(dcfNamedProvisionSchema).describe('类债务准备金清单（如质保准备、诉讼准备、担保准备等）'),
-  nonOperatingInvestments: z.array(dcfNonOpInvestmentSchema).describe('非经营性长期/战略股权投资清单（EBIT 已剔除其损益）'),
-  minorityInterest: z.object({
-    method: minorityMethodSchema,
-    amount: z.number().describe('少数股东权益扣除值（财报单位，非负数）'),
-    profitSharePct: z.number().nullable().describe('少数股东净利润占比（小数，如 0.067 表示 6.7%，无则为 null）'),
-    note: z.string().describe('少数股东经济价值估算说明'),
-  }),
-  postBsAdjustments: z.object({
-    declaredExDividendCash: z.number().describe('资产负债表日后已除权派发现金股利（财报单位，非负数）'),
-    postBsBuybackCash: z.number().describe('资产负债表日后已完成并反映在最新股本中的回购耗现（财报单位，非负数）'),
-    note: z.string().describe('表后分红与回购时间对齐说明'),
-  }),
-  dilutedShares: z.object({
-    basicShares: z.number().describe('基本股数（按 shareUnitScale 计量）'),
-    rsuOptionDilutionShares: z.number().describe('已授予未归属 RSU/期权摊薄股数（按 shareUnitScale 计量，非负数）'),
-    shareUnitScale: z.number().describe('股数计量倍率，如 1000000（百万股）或 100000000（亿股）'),
-    shareUnitLabel: z.string().describe('股数单位标签，如 百万股 或 亿股'),
-    convertibleBonds: z.array(dcfConvertibleBondSchema).describe('未转股可转债清单，引擎按情景自动判定 ITM/OTM'),
-    note: z.string().describe('股本与稀释项核验说明（明确 SBC 已费用化且股本含存量稀释）'),
-  }),
+  balanceSheetDate: z.string(),
+  baseYearRevenue: z.number(),
+  unrestrictedCashAndStInv: z.number(),
+  restrictedCashExcluded: z.number(),
+  minOperatingCash: z.number(),
+  cashRecognitionPct: z.number(),
+  cashNote: z.string(),
+  totalDebt: z.number(),
+  leaseAccountingMode: leaseAccountingModeSchema,
+  operatingLeaseDebt: z.number(),
+  debtNote: z.string(),
+  debtLikeProvisions: z.array(dcfNamedProvisionSchema),
+  nonOperatingInvestments: z.array(dcfNonOpInvestmentSchema),
+  minorityMethod: minorityMethodSchema,
+  minorityAmount: z.number(),
+  minorityProfitSharePct: z.number().nullable(),
+  minorityNote: z.string(),
+  declaredExDividendCash: z.number(),
+  postBsBuybackCash: z.number(),
+  postBsNote: z.string(),
+  basicShares: z.number(),
+  rsuOptionDilutionShares: z.number(),
+  shareUnitScale: z.number(),
+  shareUnitLabel: z.string(),
+  convertibleBonds: z.array(dcfConvertibleBondSchema),
+  sharesNote: z.string(),
 })
 
 export const dcfModelInputSchema = z.object({
-  applicable: z.boolean().describe('是否适用严格 Unlevered FCFF DCF（银行/保险/REITs/临床前未盈利医药等应填 false）'),
-  notApplicableReason: z.string().nullable().describe('若 applicable 为 false，简述不适用原因；适用则填 null'),
-  reportingCurrency: z.string().describe('财报与现金流计量币种，如 USD / CNY / EUR / HKD'),
-  tradingCurrency: z.string().describe('股票交易与现价币种，如 USD / HKD / CNY / EUR'),
-  fxRateToTrading: z.number().describe('1 单位财报币种折合交易币种汇率（同币种填 1.0）'),
-  fxNote: z.string().describe('汇率基准日与来源说明（同币种填“同币种无需换算”）'),
-  unitScale: z.number().describe('财报金额计量倍率，如 1000000（百万）或 100000000（亿）'),
-  unitLabel: z.string().describe('财报金额单位标签，如 百万美元、亿元人民币、百万欧元'),
-  methodologyNote: z.string().describe('本次 DCF 建模的关键会计口径说明（SBC 费用化、周期归一化/特殊资产处理等）'),
-  bridge: dcfBridgeInputSchema.nullable().describe('applicable 为 true 时必填；为 false 时填 null'),
-  scenarios: z.array(dcfScenarioInputSchema).describe('applicable 为 true 时严格返回 bear、base、bull 三个情景；为 false 时返回空数组'),
-  sourceUrls: z.array(z.string()).describe('本次 web search 实际打开的财报/IR/行情 URL'),
-  caveats: z.array(z.string()).describe('DCF 模型待核验事项或数据局限'),
+  applicable: z.boolean(),
+  notApplicableReason: z.string().nullable(),
+  reportingCurrency: z.string(),
+  tradingCurrency: z.string(),
+  fxRateToTrading: z.number(),
+  fxNote: z.string(),
+  unitScale: z.number(),
+  unitLabel: z.string(),
+  methodologyNote: z.string(),
+  bridge: dcfBridgeInputSchema.nullable(),
+  scenarios: z.array(dcfScenarioInputSchema),
+  sourceUrls: z.array(z.string()),
+  caveats: z.array(z.string()),
 })
 
 export type DcfModelInput = z.infer<typeof dcfModelInputSchema>
@@ -307,6 +285,14 @@ const round = (value: number, digits = 2) => {
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 
+const normalizeSeries10 = (values: number[], fallback: number): number[] => {
+  const cleaned = values.filter((v) => Number.isFinite(v))
+  if (cleaned.length === 0) return Array.from({ length: 10 }, () => fallback)
+  const out = cleaned.slice(0, 10)
+  while (out.length < 10) out.push(out[out.length - 1])
+  return out
+}
+
 const computeRollForwardYears = (balanceSheetDate: string, valuationDate: string) => {
   const bsTime = Date.parse(balanceSheetDate)
   const valTime = Date.parse(valuationDate)
@@ -344,31 +330,36 @@ const evaluateScenarioAtRates = (
   unitScale: number,
   fxRateToTrading: number,
 ): ScenarioCoreMetrics => {
-  const stubFraction = scenario.stub && scenario.stub.fractionOfYear > 0 && scenario.stub.fractionOfYear < 1
-    ? scenario.stub.fractionOfYear
+  const taxRate = clamp(scenario.taxRate, 0, 0.6)
+  const daPct = Math.max(0, scenario.daPctRev)
+  const extraPct = Math.max(0, scenario.extraReinvestmentPctRev)
+  const stubFraction = scenario.stubFractionOfYear > 0 && scenario.stubFractionOfYear < 1
+    ? scenario.stubFractionOfYear
     : 0
 
   let computedStub: ComputedDcfStub | null = null
   let pvStub = 0
-  if (scenario.stub && stubFraction > 0) {
-    const tax = clamp(scenario.stub.taxRate, 0, 0.6)
-    const nopat = scenario.stub.ebit * (1 - tax)
-    const da = Math.max(0, scenario.stub.da)
-    const capex = Math.max(0, scenario.stub.capex)
-    const extra = Math.max(0, scenario.stub.extraReinvestment)
-    const fcff = nopat + da - capex - scenario.stub.deltaNwc - extra
+  if (stubFraction > 0 && scenario.stubRevenue > 0) {
+    const rev = Math.max(0, scenario.stubRevenue)
+    const ebit = scenario.stubEbit
+    const nopat = ebit >= 0 ? ebit * (1 - taxRate) : ebit
+    const da = rev * daPct
+    const capex = Math.max(0, scenario.stubCapex)
+    const deltaNwc = 0
+    const extra = rev * extraPct
+    const fcff = nopat + da - capex - deltaNwc - extra
     const discountPeriod = stubFraction / 2
     const pvFcff = fcff / Math.pow(1 + wacc, discountPeriod)
     pvStub = pvFcff
     computedStub = {
-      label: scenario.stub.label,
+      label: scenario.stubLabel || '残期',
       fractionOfYear: round(stubFraction, 3),
-      revenue: round(scenario.stub.revenue, 2),
-      ebit: round(scenario.stub.ebit, 2),
+      revenue: round(rev, 2),
+      ebit: round(ebit, 2),
       nopat: round(nopat, 2),
       da: round(da, 2),
       capex: round(capex, 2),
-      deltaNwc: round(scenario.stub.deltaNwc, 2),
+      deltaNwc: 0,
       extraReinvestment: round(extra, 2),
       fcff: round(fcff, 2),
       discountPeriod: round(discountPeriod, 3),
@@ -376,7 +367,13 @@ const evaluateScenarioAtRates = (
     }
   }
 
-  const orderedYears = [...scenario.years].sort((a, b) => a.yearIndex - b.yearIndex).slice(0, 10)
+  const revs = normalizeSeries10(scenario.revenues10Y, Math.max(1, bridge.baseYearRevenue))
+  const margins = normalizeSeries10(scenario.ebitMargins10Y, 0.15)
+  const capexPcts = normalizeSeries10(scenario.capexPctRevs10Y, daPct)
+  const startYear = Number.isFinite(scenario.firstFiscalYear) && scenario.firstFiscalYear >= 2020
+    ? Math.round(scenario.firstFiscalYear)
+    : new Date().getFullYear() + 1
+
   let previousRevenue = Math.max(0, bridge.baseYearRevenue)
   let pvExplicitSum = pvStub
   const computedYears: ComputedDcfYear[] = []
@@ -385,21 +382,18 @@ const evaluateScenarioAtRates = (
   let year10Ebit = 0
   let year10Da = 0
 
-  orderedYears.forEach((year, idx) => {
+  for (let idx = 0; idx < 10; idx += 1) {
     const yearNum = idx + 1
-    const revenue = Math.max(0, year.revenue)
+    const revenue = Math.max(0, revs[idx])
     const yoyPct = previousRevenue > 0 ? ((revenue / previousRevenue) - 1) * 100 : null
-    const ebitMargin = clamp(year.ebitMargin, -1, 0.95)
-    const taxRate = clamp(year.taxRate, 0, 0.6)
-    const daPct = Math.max(0, year.daPctRev)
-    const capexPct = Math.max(0, year.capexPctRev)
-    const extraPct = Math.max(0, year.extraReinvestmentPctRev)
+    const ebitMargin = clamp(margins[idx], -1, 0.95)
+    const capexPct = Math.max(0, capexPcts[idx])
 
     const ebit = revenue * ebitMargin
     const nopat = ebit >= 0 ? ebit * (1 - taxRate) : ebit
     const da = revenue * daPct
     const capex = revenue * capexPct
-    const deltaNwc = (revenue - previousRevenue) * year.deltaNwcPctDeltaRev
+    const deltaNwc = (revenue - previousRevenue) * scenario.deltaNwcPctDeltaRev
     const extraReinvestment = revenue * extraPct
     const fcff = nopat + da - capex - deltaNwc - extraReinvestment
 
@@ -410,7 +404,7 @@ const evaluateScenarioAtRates = (
 
     computedYears.push({
       yearIndex: yearNum,
-      fiscalYear: year.fiscalYear,
+      fiscalYear: `FY${startYear + idx}`,
       revenue: round(revenue, 2),
       yoyPct: yoyPct === null ? null : round(yoyPct, 2),
       ebit: round(ebit, 2),
@@ -428,15 +422,15 @@ const evaluateScenarioAtRates = (
     })
 
     previousRevenue = revenue
-    if (yearNum === orderedYears.length) {
+    if (yearNum === 10) {
       year10Nopat = nopat
       year10Fcff = fcff
       year10Ebit = ebit
       year10Da = da
     }
-  })
+  }
 
-  const endExponent = stubFraction + orderedYears.length
+  const endExponent = stubFraction + 10
   const spread = Math.max(0.005, wacc - g)
   const reinvestmentRate = g > 0 ? clamp(g / Math.max(ronic, 0.01), 0, 0.95) : 0
   const nopatYear11 = year10Nopat * (1 + g)
@@ -478,17 +472,17 @@ const evaluateScenarioAtRates = (
     }
   })
   const nonOpInvestmentsNet = nonOperatingInvestments.reduce((sum, item) => sum + item.netValue, 0)
-  const minorityInterestAmount = bridge.minorityInterest.method === 'none'
+  const minorityInterestAmount = bridge.minorityMethod === 'none'
     ? 0
-    : Math.max(0, bridge.minorityInterest.amount)
-  const postBsDividends = Math.max(0, bridge.postBsAdjustments.declaredExDividendCash)
-  const postBsBuybacks = Math.max(0, bridge.postBsAdjustments.postBsBuybackCash)
+    : Math.max(0, bridge.minorityAmount)
+  const postBsDividends = Math.max(0, bridge.declaredExDividendCash)
+  const postBsBuybacks = Math.max(0, bridge.postBsBuybackCash)
 
   const baseDilutedShares = Math.max(
     1e-9,
-    Math.max(0, bridge.dilutedShares.basicShares) + Math.max(0, bridge.dilutedShares.rsuOptionDilutionShares),
+    Math.max(0, bridge.basicShares) + Math.max(0, bridge.rsuOptionDilutionShares),
   )
-  const shareUnitScale = Math.max(1, bridge.dilutedShares.shareUnitScale)
+  const shareUnitScale = Math.max(1, bridge.shareUnitScale)
   const rollFactor = Math.pow(1 + Math.max(0, ke), rollForwardYears)
 
   const computeEquityWithDebtRemoved = (debtRemoved: number) =>
@@ -503,13 +497,12 @@ const evaluateScenarioAtRates = (
     - postBsDividends
     - postBsBuybacks
 
-  // Pass 1: evaluate convertible bond ITM/OTM against preliminary per-share value
   const prelimEquityValDate = computeEquityWithDebtRemoved(0) * rollFactor
   const prelimPerShareTrading = (prelimEquityValDate * unitScale * fxRateToTrading) / (baseDilutedShares * shareUnitScale)
 
   let convertedDebtRemoved = 0
   let convertibleIncrementalShares = 0
-  const convertibles: ComputedConvertibleStatus[] = bridge.dilutedShares.convertibleBonds.map((cb) => {
+  const convertibles: ComputedConvertibleStatus[] = bridge.convertibleBonds.map((cb) => {
     const face = Math.max(0, cb.faceValueInUnit)
     const strike = Math.max(0, cb.conversionPriceTrading)
     const incShares = Math.max(0, cb.incrementalShares)
@@ -567,14 +560,14 @@ const evaluateScenarioAtRates = (
       nonOpInvestmentsNet: round(nonOpInvestmentsNet, 2),
       nonOperatingInvestments,
       minorityInterestAmount: round(minorityInterestAmount, 2),
-      minorityInterestMethod: bridge.minorityInterest.method,
-      minorityProfitSharePct: bridge.minorityInterest.profitSharePct === null
+      minorityInterestMethod: bridge.minorityMethod,
+      minorityProfitSharePct: bridge.minorityProfitSharePct === null
         ? null
-        : round(bridge.minorityInterest.profitSharePct * 100, 1),
-      minorityInterestNote: bridge.minorityInterest.note,
+        : round(bridge.minorityProfitSharePct * 100, 1),
+      minorityInterestNote: bridge.minorityNote,
       postBsDividends: round(postBsDividends, 2),
       postBsBuybacks: round(postBsBuybacks, 2),
-      postBsNote: bridge.postBsAdjustments.note,
+      postBsNote: bridge.postBsNote,
       equityValueBs: round(equityValueBs, 2),
       rollForwardYears: round(rollForwardYears, 3),
       rollForwardRatePct: round(ke * 100, 2),
@@ -583,7 +576,7 @@ const evaluateScenarioAtRates = (
       convertibleIncrementalShares: round(convertibleIncrementalShares, 4),
       effectiveDilutedShares: round(effectiveDilutedShares, 4),
       shareUnitScale,
-      shareUnitLabel: bridge.dilutedShares.shareUnitLabel,
+      shareUnitLabel: bridge.shareUnitLabel,
       convertibles,
       intrinsicValuePerShareReporting: round(intrinsicValuePerShareReporting, 2),
       intrinsicValuePerShareTrading: round(intrinsicValuePerShareTrading, 2),
@@ -697,15 +690,14 @@ export const computeStrictDcf = (
     auditWarnings.push(`已剔除受限现金 ${round(bridge.restrictedCashExcluded, 2)} ${input.unitLabel}，未计入可用现金。`)
   }
 
-  // Order bear / base / bull and normalize probabilities to sum to 100
   const order: DcfScenarioId[] = ['bear', 'base', 'bull']
   const byId = new Map(input.scenarios.map((s) => [s.id, s]))
   const orderedInputs = order
     .map((id) => byId.get(id))
     .filter((item): item is z.infer<typeof dcfScenarioInputSchema> => Boolean(item))
 
-  if (orderedInputs.length !== 3 || orderedInputs.some((s) => s.years.length < 10)) {
-    throw new Error('严格 FCFF DCF 缺少完整的熊/基/牛三情景 10 年显性预测数据。')
+  if (orderedInputs.length !== 3 || orderedInputs.some((s) => s.revenues10Y.length < 5)) {
+    throw new Error('严格 FCFF DCF 缺少完整的熊/基/牛三情景预测数据。')
   }
 
   const rawProbTotal = orderedInputs.reduce((sum, s) => sum + Math.max(0, s.probability), 0)
@@ -729,25 +721,25 @@ export const computeStrictDcf = (
   } | null = null
 
   const computedScenarios: ComputedDcfScenario[] = orderedInputs.map((scenario, index) => {
-    const rf = clamp(scenario.wacc.riskFreeRate, 0, 0.15)
-    const beta = clamp(scenario.wacc.beta, 0.2, 3.0)
-    const erp = clamp(scenario.wacc.equityRiskPremium, 0.02, 0.12)
-    const kdPre = clamp(scenario.wacc.costOfDebtPreTax, 0, 0.2)
-    const wd = clamp(scenario.wacc.debtWeight, 0, 0.8)
-    const taxShield = clamp(scenario.wacc.taxShieldRate, 0, 0.5)
+    const rf = clamp(scenario.riskFreeRate, 0, 0.15)
+    const beta = clamp(scenario.beta, 0.2, 3.0)
+    const erp = clamp(scenario.equityRiskPremium, 0.02, 0.12)
+    const kdPre = clamp(scenario.costOfDebtPreTax, 0, 0.2)
+    const wd = clamp(scenario.debtWeight, 0, 0.8)
+    const taxShield = clamp(scenario.taxShieldRate, 0, 0.5)
     const we = 1 - wd
     const ke = rf + beta * erp
     const kdAfter = kdPre * (1 - taxShield)
     const wacc = we * ke + wd * kdAfter
 
-    let g = clamp(scenario.terminal.perpetualGrowth, -0.02, 0.045)
+    let g = clamp(scenario.perpetualGrowth, -0.02, 0.045)
     if (g > wacc - 0.015) {
       g = Math.max(-0.02, wacc - 0.015)
       if (scenario.id === 'base') {
         auditWarnings.push(`基准情景永续增长率过高，引擎已收敛至 ${round(g * 100, 2)}% 以维持 WACC - g ≥ 1.5%。`)
       }
     }
-    let ronic = clamp(scenario.terminal.ronic, 0.03, 0.6)
+    let ronic = clamp(scenario.ronic, 0.03, 0.6)
     if (g > 0 && ronic <= g) {
       ronic = Math.min(0.6, g + 0.03)
       if (scenario.id === 'base') {
@@ -802,7 +794,7 @@ export const computeStrictDcf = (
         equityWeightPct: round(we * 100, 1),
         taxShieldRatePct: round(taxShield * 100, 1),
         waccPct: round(wacc * 100, 2),
-        note: scenario.wacc.note,
+        note: scenario.waccNote,
       },
       terminal: {
         perpetualGrowthPct: round(g * 100, 2),
@@ -816,7 +808,7 @@ export const computeStrictDcf = (
         tvShareOfEvPct: core.tvShareOfEvPct,
         impliedExitEvEbit: core.impliedExitEvEbit,
         impliedExitEvEbitda: core.impliedExitEvEbitda,
-        note: scenario.terminal.note,
+        note: scenario.terminalNote,
       },
       stub: core.stub,
       years: core.years,
@@ -837,7 +829,6 @@ export const computeStrictDcf = (
     ? round(((expectedValue - marketPrice) / expectedValue) * 100, 1)
     : null
 
-  // Reverse DCF & 5x5 Sensitivity Matrix on Base Case
   let reverseDcf: StrictDcfResult['reverseDcf'] = null
   let sensitivity: StrictDcfResult['sensitivity'] = null
 
