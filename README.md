@@ -37,7 +37,7 @@ docker --context kiri compose -f compose.dev.yaml run --rm --no-deps \
   bun src/scripts/import-screener.ts /legacy --dry-run
 ```
 
-迁移是一次性复制。切换后停止旧服务，避免两边各自录入。回退时先备份新状态并停止后台，再到旧目录执行 `docker --context kiri compose up -d web`。旧版只保留迁移时的数据，后续修改不会自动反向同步。
+迁移是一次性复制。切换后停止旧服务，避免两边各自录入。旧版源码已归档至 stock 根仓库的 `bd529fb`，原目录仅保留本地导入快照。回查旧实现可在根仓库运行 `git show bd529fb:buffett-screener/README.md`。新版修改不会自动回写旧快照。
 
 ### 命令行
 
