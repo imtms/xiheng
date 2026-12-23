@@ -1,0 +1,76 @@
+{
+  "version": "1.0",
+  "universe": {
+    "cn_indices": [
+      { "code": "000510", "name": "中证A500" },
+      { "code": "000300", "name": "沪深300" }
+    ],
+    "us_indices": [
+      { "code": "SP500", "name": "S&P 500" },
+      { "code": "NDX100", "name": "NASDAQ-100" }
+    ]
+  },
+  "stage0_quality_screen": {
+    "us": {
+      "min_market_cap_usd_b": 3.0,
+      "min_5y_roic_pct": 12.0,
+      "min_5y_roe_fin_pct": 13.0,
+      "min_positive_ni_years": 4,
+      "max_pe_extreme_cap": 65.0,
+      "note": "No low-PE/EV-EBIT cap to avoid filtering out cyclical-trough physical compounders."
+    },
+    "cn": {
+      "min_market_cap_cny_b": 20.0,
+      "min_5y_roic_pct": 11.0,
+      "min_5y_roe_fin_pct": 12.0,
+      "min_positive_ni_years": 4,
+      "max_pe_extreme_cap": 65.0,
+      "note": "CAS financing interest deducted; negative NWC float flagged separately."
+    }
+  },
+  "stage1_forensic_rules": {
+    "max_net_debt_to_ebitda": 2.0,
+    "ideal_net_debt_to_ebitda": 1.5,
+    "min_interest_coverage": 8.0,
+    "min_5y_fcf_to_ni_pct": 70.0,
+    "max_sbc_to_rev_warn_pct": 5.0,
+    "max_rd_cap_ratio_warn_pct": 15.0,
+    "min_nci_profit_share_economic_flag_pct": 5.0
+  },
+  "two_gate_policy": {
+    "gate1_starter": {
+      "allowed_business_types": ["compounder"],
+      "allowed_ai_wall_levels": ["L0", "L1", "L2"],
+      "min_mos_pct": -5.0,
+      "min_strict_perp_irr_pct": 9.0,
+      "min_fixed_mult_10y_irr_pct": 10.0,
+      "suggested_weight_range_pct": [4.0, 6.0]
+    },
+    "gate2_add_core": {
+      "allowed_business_types": ["compounder", "cash_cow", "cyclical_leader"],
+      "allowed_ai_wall_levels": ["L0", "L1", "L2"],
+      "min_strict_perp_irr_pct": 10.0,
+      "min_mos_pct_compounder": 15.0,
+      "min_mos_pct_non_compounder": 20.0,
+      "min_fixed_mult_10y_irr_pct": 11.0,
+      "suggested_weight_range_pct": [8.0, 15.0]
+    }
+  },
+  "portfolio_guardrails": {
+    "max_single_real_factor_pct": 40.0,
+    "max_single_stock_cost_pct": 20.0,
+    "max_top3_pct": 55.0,
+    "ah_dividend_tax": {
+      "a_share_hold_gt_1y": 0.0,
+      "hk_stock_connect": 0.20,
+      "hk_offshore": 0.10
+    }
+  },
+  "bark_alerts": {
+    "notify_on_gate_upgrade": true,
+    "notify_on_sentinel_breach": true,
+    "notify_on_ah_arbitrage_flip": true,
+    "notify_on_new_scan_candidates": true,
+    "group": "BuffettScreener"
+  }
+}

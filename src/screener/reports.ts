@@ -1,0 +1,156 @@
+import { readAnalysis, readManifest } from '../services/repository.js'
+import type { StrictDcfResult } from '../lib/dcf-engine.js'
+import { ticker, targetSchema, clamp, round, symbolKey, type FCFF, type Sentinel } from './model.js'
+import { classify } from './analysis.js'
+
+interface Report {
+  company: { symbol: string; name: string; currency: string; sector?: string; price: number }
+  valuation: { strictDcf?: StrictDcfResult }
+  research?: { id: string; title: string; conclusion: string; risk: string; sourceUrls: string[] }[]
+  kpis?: {
+    id: string
+    priority: string
+    name: string
+    current: number
+    threshold: number
+    unit: string
+    trigger: string
+    hypothesis: string
+  }[]
+}
+export async function reportFor(symbol: string) {
+  const key = symbolKey(symbol)
+  const listing = (await readManifest()).targets.find((r) => symbolKey(r.symbol) === key)
+  if (!listing) return null
+  const report = await readAnalysis<Report>(listing.symbol)
+  if (symbolKey(report.company.symbol) !== key) throw Error('报告代码与索引不一致')
+  return { listing, report }
+}
+export async function context(symbol: string) {
+  const source = await reportFor(symbol)
+  if (!source) return null
+  const { listing, report } = source
+  const d = report.valuation.strictDcf
+  const s = d?.scenarios.find((x) => x.id === 'base'),
+    first = s?.years[0]
+  const suggestions =
+    s && first
+      ? {
+          base_wacc_pct: s.wacc.waccPct,
+          base_opm_pct: first.ebitMarginPct,
+          y1_growth_pct: first.yoyPct,
+          capex_pct: round((first.capex / first.revenue) * 100),
+        }
+      : null
+  return { listing, research: report.research || [], suggestions, auditWarnings: d?.auditWarnings || [] }
+}
+export function fromReport(report: Report) {
+  const { company, valuation } = report,
+    d = valuation.strictDcf
+  if (!d?.applicable || d.scenarios.length !== 3 || !(company.price > 0))
+    throw Error('报告缺少可转换的严格 DCF 或分析价，请使用最新财报建模')
+  const identity = ticker(company.symbol)
+  const currency = { CN: 'CNY', US: 'USD', HK: 'HKD' }[identity.market]
+  if (company.currency !== currency || d.tradingCurrency !== currency || !(d.fxRateToTrading > 0))
+    throw Error('交易币种或市场不支持自动换算，请查看原报告')
+  // Convert reporting amounts and diluted shares separately to billions in the quote currency.
+  // The manifest rounds FX to four decimals. Recover tiny rates from the largest positive pair.
+  const largest = d.scenarios.reduce((a, b) => (a.intrinsicValuePerShare > b.intrinsicValuePerShare ? a : b))
+  const ratio = largest.intrinsicValuePerShare / largest.bridge.intrinsicValuePerShareReporting
+  const recover = d.fxRateToTrading < 0.01 && ratio > 0 && Math.abs(ratio - d.fxRateToTrading) < 0.000051
+  const unit = (d.unitScale * (recover ? ratio : d.fxRateToTrading)) / 1e9
+  const base = d.scenarios.find((s) => s.id === 'base')!,
+    year = base.years[0]
+  if (year.yoyPct == null || year.yoyPct <= -100 || !year.revenue) throw Error('无法还原报告基年收入')
+  const revenue = year.revenue / (1 + year.yoyPct / 100)
+  const bridge = base.bridge
+  const shares = (bridge.effectiveDilutedShares * bridge.shareUnitScale) / 1e9
+  function scenario(id: 'bear' | 'base' | 'bull'): FCFF {
+    const s = valuation.strictDcf!.scenarios.find((v) => v.id === id)!
+    const first = s.years[0],
+      b = s.bridge
+    const delta = s.years.map((y, i) => y.revenue - (s.years[i - 1]?.revenue ?? revenue))
+    const pos = delta.map(Math.abs).indexOf(Math.max(...delta.map(Math.abs)))
+    const nwc = delta[pos] ? s.years[pos].deltaNwc / delta[pos] : 0
+    // Discount factors retain more precision than the displayed two-decimal WACC.
+    const displayed = s.wacc.waccPct / 100
+    const implied = (s.terminal.tvRoic / s.terminal.pvTvRoic) ** (1 / (10 + (s.stub?.fractionOfYear || 0))) - 1
+    const wacc = implied > 0 && Math.abs(implied - displayed) <= 0.000051 ? implied : displayed
+    return {
+      prob: s.probability,
+      wacc,
+      ke: s.wacc.costOfEquityPct / 100,
+      g: s.terminal.perpetualGrowthPct / 100,
+      ronic: s.terminal.ronicPct / 100,
+      tax: first.taxRatePct / 100,
+      da_pct: first.da / first.revenue,
+      dnwc_pct: nwc,
+      rev_growths: s.years.map((y, i) => y.revenue / (s.years[i - 1]?.revenue ?? revenue) - 1),
+      ebit_margins: s.years.map((y) => y.ebitMarginPct / 100),
+      capex_pcts: s.years.map((y) => y.capex / y.revenue),
+      report: {
+        stub: s.stub?.fractionOfYear || 0,
+        stubFlow: (s.stub?.fcff || 0) * unit,
+        stubPeriod: s.stub?.discountPeriod || 0,
+        periods: s.years.map((y) => y.discountPeriod),
+        extra: s.years.map((y) => y.extraReinvestment / y.revenue),
+        bridgeDelta: (b.equityValueBs - b.enterpriseValueBs) * unit,
+        shares: (b.effectiveDilutedShares * b.shareUnitScale) / 1e9,
+        nonOp: bridge.nonOpInvestmentsNet * unit,
+      },
+    }
+  }
+  const profile = classify(company.name, company.sector || '')
+  const sentinels: Sentinel[] = []
+  for (const k of report.kpis || []) {
+    if (!['below', 'above'].includes(k.trigger) || !Number.isFinite(k.current) || !Number.isFinite(k.threshold))
+      continue
+    sentinels.push({
+      id: identity.symbol + '-' + k.id,
+      name: k.name,
+      current: k.current,
+      threshold: k.threshold,
+      unit: k.unit || '',
+      action: k.hypothesis || '复核原报告',
+      priority: k.priority === 'P0' ? 'P0' : 'P1',
+      op: k.trigger === 'below' ? 'lt' : 'gt',
+    })
+  }
+  return targetSchema.parse({
+    ...identity,
+    name: company.name,
+    currency,
+    model_type: 'fcff_dcf',
+    sector: company.sector,
+    report_symbol: company.symbol,
+    report_date: d.valuationDate,
+    business_type: profile.cyclical ? 'cyclical_leader' : 'cash_cow',
+    ai_wall: profile.ai_wall,
+    real_factor: profile.factor || '待核验',
+    base_rev: revenue * unit,
+    dist_oe0: Math.max(0, year.fcff * unit),
+    fixed_g10: clamp((base.years[9].revenue / revenue) ** 0.1 - 1, 0, 0.12),
+    scenarios: { bear: scenario('bear'), base: scenario('base'), bull: scenario('bull') },
+    bridge: {
+      bs_date: d.balanceSheetDate || d.valuationDate,
+      cash: bridge.recognizedCash * unit,
+      min_op_cash: bridge.minOperatingCash * unit,
+      debt:
+        (Math.max(0, bridge.totalDebt - bridge.convertedDebtRemoved) +
+          bridge.operatingLeaseDebt +
+          bridge.provisionsTotal) *
+        unit,
+      non_op_net: bridge.nonOpInvestmentsNet * unit,
+      nci: bridge.minorityInterestAmount * unit,
+      post_bs_outflow: (bridge.postBsDividends + bridge.postBsBuybacks) * unit,
+      diluted_shares: shares,
+    },
+    sentinels,
+    analysis_notes: [
+      `来自析衡 ${d.valuationDate} 严格 DCF，按报告汇率折为 ${currency}，沿用各情景股本与权益调整。原报表舍入、估值日期变化会产生差异。`,
+      '复核提示：恒定倍数暂用首年非负 FCFF 与十年营收复合增速（上限 12%）估算。请校准可分配盈余与长期增速，复核商业模式、AI 防御和因子。',
+      ...(recover ? ['报告汇率精度不足，使用报告两种币种的每股价值比率近似还原。'] : []),
+      ...d.auditWarnings,
+    ],
+  })
+}

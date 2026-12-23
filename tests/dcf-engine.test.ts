@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { fromReport } from '../src/screener/reports.js'
+import { evaluate } from '../src/screener/valuation.js'
 import { describe, test } from 'bun:test'
 import { computeStrictDcf, type DcfModelInput } from '../src/lib/dcf-engine.js'
 
@@ -180,6 +182,22 @@ describe('strict FCFF DCF deterministic engine', () => {
     assert.equal(result.sensitivity.rows[2][2].isBase, true)
     assert.equal(result.sensitivity.rows[2][2].valuePerShare, base.intrinsicValuePerShare)
     assert.ok((result.sensitivity.rows[0][2].valuePerShare ?? 0) > (result.sensitivity.rows[4][2].valuePerShare ?? 0))
+  })
+
+  test('imports the three scenarios with FX, stub, dilution and a draft-only status', () => {
+    const strictDcf = computeStrictDcf(sampleInput(), 50, '2026-12-02')
+    const imported = fromReport({
+      company: {symbol: '0700.HK', name: 'Test', currency: 'HKD', price: 50},
+      valuation: {strictDcf},
+    })
+    assert.equal(imported.symbol, '00700.HK')
+    assert.equal(imported.review_status, 'draft')
+    const v = evaluate(imported, 50, undefined, imported.report_date)
+    assert.ok(Math.abs(v.pw_val - strictDcf.expectedValue!) < 0.03)
+    for (const scenario of strictDcf.scenarios) {
+      const value = { bear: v.bear_val, base: v.base_val, bull: v.bull_val }[scenario.id]
+      assert.ok(Math.abs(value - scenario.intrinsicValuePerShare) < 0.03)
+    }
   })
 
   test('handles non-FCFF industries gracefully with applicable=false', () => {

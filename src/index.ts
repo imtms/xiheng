@@ -6,6 +6,7 @@ import { analysisModel, analysisReasoningEffort } from './lib/analysis-config.js
 import { adminPage } from './lib/admin-page.js'
 import { isValidSymbol, normalizeSymbol } from './lib/symbol.js'
 import adminRoutes from './routes/admin.js'
+import screenerRoutes from './routes/screener.js'
 import { frontendRepoPath, readManifest } from './services/repository.js'
 import { initializeTasks, recoverInterruptedTasks } from './services/tasks.js'
 
@@ -51,6 +52,8 @@ app.get('/api/health', async (_request, response) => {
   })
 })
 app.use('/api/admin', adminRoutes)
+app.use('/api/screener', screenerRoutes)
+app.use('/workbench', express.static(path.resolve(import.meta.dir, import.meta.path.endsWith('.ts') ? '../dist/workbench' : 'workbench')))
 app.get('/:symbol', (request, response, next) => {
   if (!isValidSymbol(request.params.symbol)) {
     next()
@@ -72,7 +75,7 @@ await initializeTasks()
 await recoverInterruptedTasks()
 
 const server = app.listen(port, host, () => {
-  console.log(`析衡独立分析后台：http://${host}:${port}`)
+  console.log(`析衡研究后台：http://${host}:${port}`)
 })
 
 const shutdown = () => server.close()

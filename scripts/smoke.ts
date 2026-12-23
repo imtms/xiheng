@@ -57,7 +57,7 @@ try {
   await new Promise<void>((resolve, reject) => socket.close((error) => error ? reject(error) : resolve()))
   const env = {
     ...process.env, HOST: '127.0.0.1', PORT: String(port), TASKS_FILE: tasks,
-    FRONTEND_REPO_PATH: frontend, OPENAI_API_KEY: '', OPENAI_BASE_URL: '',
+    FRONTEND_REPO_PATH: frontend, OPENAI_API_KEY: '', OPENAI_BASE_URL: '', BARK_WEBHOOK_URL: '',
     NODE_ENV: 'production',
   }
   server = Bun.spawn([process.execPath, path.join(app, 'index.js')], { cwd: work, env, stdout: 'inherit', stderr: 'inherit' })
@@ -77,6 +77,51 @@ try {
   const admin = await fetch(base)
   assert.ok((await admin.text()).includes('析衡'))
   assert.equal(admin.headers.get('x-frame-options'), 'DENY')
+  assert.equal((await fetch(`${base}/workbench/app.js`)).status, 200)
+  assert.equal((await fetch(`${base}/workbench/app.css`)).status, 200)
+  const privatePath = path.join(work, 'screener/portfolio.json')
+  await mkdir(path.dirname(privatePath))
+  const snapshot = JSON.stringify({
+    version: 1, revision: 1, generated_at: '2026-12-20 21:00:00', custom: [],
+    macro: { hkd_cny: 0.85, usd_cny: 7.1, us_10y_rf: 0.045, cn_10y_rf: 0.02 },
+    quotes: { usLII: { price: 100 }, usCB: { price: 210, historical: true } },
+  })
+  await writeFile(privatePath, snapshot)
+  const post = (endpoint: string, body: unknown) => fetch(base + '/api/screener/' + endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const draft = { symbol: 'LII', revision: 1, changes: { base_wacc_pct: 10.18 }, status: 'draft' }
+  const trial = await post('calibrate/preview', { symbol: draft.symbol, changes: draft.changes, price: 90 })
+  assert.equal((await trial.json()).price, 90)
+  assert.equal((await post('watchlist/update', { ...draft, price: 90 })).status, 400)
+  assert.equal((await post('watchlist/update', { ...draft, symbol: 'CB', status: 'verified' })).status, 400)
+  assert.equal((await (await post('bark/test', {})).json()).sent, false)
+  assert.equal(await readFile(privatePath, 'utf8'), snapshot)
+  const changed = await (await post('watchlist/update', draft)).json()
+  assert.equal(changed.draft_ranked[0].price, 100)
+  assert.equal((await post('watchlist/update', draft)).status, 409)
+  const restored = await (await post('watchlist/remove', { symbol: 'LII', revision: 2 })).json()
+  assert.equal(restored.draft_ranked.length, 0)
+  const plan = {
+    selection: 'oe_anchor', industry: 'consumer',
+    inputs: { fcff_dcf: {}, insurer_excess_return: {}, oe_anchor: { oe0_b: 1.1, drag_pct: 5.75 } },
+  }
+  const beforeLab = await readFile(privatePath, 'utf8')
+  const simulation = await post('calibrate/preview', { symbol: 'LII', plan, price: 80 })
+  const compared = await simulation.json()
+  assert.equal(compared.model_type, 'oe_anchor')
+  assert.equal(compared.price, 80)
+  const labDraft = { symbol: 'LII', revision: 3, plan, status: 'draft' }
+  assert.equal((await post('watchlist/update', { ...labDraft, plan: { ...plan, selection: 'insurer_excess_return' } })).status, 400)
+  assert.equal(await readFile(privatePath, 'utf8'), beforeLab)
+  assert.equal((await post('watchlist/update', labDraft)).status, 200)
+  const loaded = await (await fetch(base + '/api/screener/target/LII')).json()
+  assert.deepEqual(loaded.target.lab.plan, plan)
+  assert.equal(loaded.target.lab.origin.model_type, 'fcff_dcf')
+  assert.equal(loaded.quote.price, 100)
+  assert.equal((await post('watchlist/update', labDraft)).status, 409)
+  assert.equal((await fetch(base + '/data/screener/portfolio.json')).status, 404)
+  assert.equal(await readFile(path.join(frontend, 'public/data/index.json'), 'utf8'), initialManifest)
   const preview = await fetch(`${base}/preview/AAPL`, { redirect: 'manual' })
   assert.equal(preview.status, 302)
   assert.equal(preview.headers.get('location'), '/AAPL')

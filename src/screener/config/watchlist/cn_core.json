@@ -1,0 +1,165 @@
+[
+  {
+    "symbol": "300750.SZ",
+    "quote_code": "sz300750",
+    "ah_pair_code": "hk03750",
+    "name": "宁德时代",
+    "market": "CN",
+    "currency": "CNY",
+    "business_type": "compounder",
+    "ai_wall": "L1",
+    "moat_direction": "stable",
+    "real_factor": "全球新能源车与AI储能制造",
+    "model_type": "oe_anchor",
+    "dividend_yield_pct": 2.8,
+    "oe_params": {
+      "oe0_b": 63.0,
+      "g1_5": 0.080,
+      "g6_10": 0.050,
+      "gt": 0.025,
+      "ke_base": 0.095,
+      "ke_bear": 0.105,
+      "ke_bull": 0.090,
+      "excess_cash_b": 60.0,
+      "diluted_shares_b": 4.6273,
+      "workspace_base_anchor": 250.08,
+      "workspace_bear_anchor": 140.0,
+      "workspace_bull_anchor": 360.0,
+      "fixed_g10": 0.062,
+      "reinv_drag": 0.12
+    },
+    "sentinels": [
+      { "id": "catl-cfo", "priority": "P0", "name": "单季经营现金流(亿元)", "current": 14.1, "threshold": 150.0, "op": "lt", "unit": "亿元", "action": "核查账期缩短后现金流是否于Q4恢复至200亿+" },
+      { "id": "catl-gm", "priority": "P0", "name": "综合毛利率", "current": 20.69, "threshold": 19.0, "op": "lt", "unit": "%", "action": "核查退税取消与消费税向下游传导是否失效" }
+    ]
+  },
+  {
+    "symbol": "000333.SZ",
+    "quote_code": "sz000333",
+    "ah_pair_code": "hk00300",
+    "name": "美的集团",
+    "market": "CN",
+    "currency": "CNY",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "全球家电效率制造与出海",
+    "model_type": "oe_anchor",
+    "dividend_yield_pct": 4.3,
+    "oe_params": {
+      "oe0_b": 37.61,
+      "g1_5": 0.055,
+      "g6_10": 0.040,
+      "gt": 0.025,
+      "ke_base": 0.093,
+      "ke_bear": 0.102,
+      "ke_bull": 0.088,
+      "excess_cash_b": 60.79,
+      "diluted_shares_b": 7.48206,
+      "workspace_base_anchor": 88.21,
+      "workspace_bear_anchor": 58.0,
+      "workspace_bull_anchor": 115.0,
+      "fixed_g10": 0.048,
+      "reinv_drag": 0.05
+    },
+    "sentinels": [
+      { "id": "midea-cfo-yoy", "priority": "P0", "name": "9M经营现金流同比", "current": -29.6, "threshold": -20.0, "op": "lt", "unit": "%", "action": "年报核查应付返利回吐是否为阶段性扰动" }
+    ]
+  },
+  {
+    "symbol": "300760.SZ",
+    "quote_code": "sz300760",
+    "name": "迈瑞医疗",
+    "market": "CN",
+    "currency": "CNY",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "中国医疗设备与出海研发平台",
+    "model_type": "oe_anchor",
+    "dividend_yield_pct": 3.5,
+    "oe_params": {
+      "oe0_b": 8.80,
+      "g1_5": 0.075,
+      "g6_10": 0.055,
+      "gt": 0.025,
+      "ke_base": 0.090,
+      "ke_bear": 0.098,
+      "ke_bull": 0.085,
+      "excess_cash_b": 10.50,
+      "diluted_shares_b": 1.2124,
+      "workspace_base_anchor": 161.29,
+      "workspace_bear_anchor": 102.0,
+      "workspace_bull_anchor": 225.0,
+      "fixed_g10": 0.065,
+      "reinv_drag": 0.06
+    },
+    "sentinels": [
+      { "id": "mindray-intl", "priority": "P0", "name": "海外收入占比", "current": 53.0, "threshold": 48.0, "op": "lt", "unit": "%", "action": "核查国际IVD/监护扩张是否受阻" }
+    ]
+  },
+  {
+    "symbol": "600309.SH",
+    "quote_code": "sh600309",
+    "name": "万华化学",
+    "market": "CN",
+    "currency": "CNY",
+    "business_type": "cyclical_leader",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "全球化工周期与聚氨酯寡头",
+    "model_type": "oe_anchor",
+    "dividend_yield_pct": 3.0,
+    "oe_params": {
+      "oe0_b": 16.5,
+      "g1_5": 0.050,
+      "g6_10": 0.035,
+      "gt": 0.020,
+      "ke_base": 0.100,
+      "ke_bear": 0.110,
+      "ke_bull": 0.095,
+      "excess_cash_b": 0.0,
+      "diluted_shares_b": 3.1397,
+      "workspace_base_anchor": 63.27,
+      "workspace_bear_anchor": 29.0,
+      "workspace_bull_anchor": 92.0,
+      "fixed_g10": 0.042,
+      "reinv_drag": 0.15
+    },
+    "sentinels": [
+      { "id": "wanhua-roiic", "priority": "P0", "name": "7年增量ROIIC", "current": 4.8, "threshold": 6.0, "op": "lt", "unit": "%", "action": "周期高杠杆严守25%-30%折价不碰Gate 1" }
+    ]
+  },
+  {
+    "symbol": "09999.HK",
+    "quote_code": "hk09999",
+    "name": "网易",
+    "market": "HK",
+    "currency": "HKD",
+    "business_type": "compounder",
+    "ai_wall": "L1",
+    "moat_direction": "stable",
+    "real_factor": "中国长青游戏与AI内容降本",
+    "model_type": "oe_anchor",
+    "dividend_yield_pct": 3.2,
+    "oe_params": {
+      "oe0_b": 36.66,
+      "g1_5": 0.045,
+      "g6_10": 0.030,
+      "gt": 0.020,
+      "ke_base": 0.095,
+      "ke_bear": 0.105,
+      "ke_bull": 0.090,
+      "excess_cash_b": 134.62,
+      "diluted_shares_b": 3.22422,
+      "workspace_base_anchor": 210.30,
+      "workspace_bear_anchor": 145.0,
+      "workspace_bull_anchor": 285.0,
+      "fixed_g10": 0.038,
+      "reinv_drag": 0.03
+    },
+    "sentinels": [
+      { "id": "ntes-game-g", "priority": "P0", "name": "自研长青游戏年增速", "current": 4.0, "threshold": -2.0, "op": "lt", "unit": "%", "action": "核查长青底座是否结构性衰减" }
+    ]
+  }
+]

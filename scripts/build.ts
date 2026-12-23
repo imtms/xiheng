@@ -7,9 +7,13 @@ for (const entry of await readdir('dist')) {
   await rm(path.join('dist', entry), { recursive: true, force: true })
 }
 
+await import('./build-ui.js')
+
 const result = await Bun.build({
   entrypoints: [
     './src/index.ts',
+    './src/scripts/import-screener.ts',
+    './src/scripts/screener.ts',
     './src/scripts/rebuild-sectors.ts',
     './src/scripts/rebuild-valuations.ts',
   ],

@@ -1,0 +1,316 @@
+[
+  {
+    "symbol": "LII",
+    "quote_code": "usLII",
+    "name": "Lennox International",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "北美住宅与商用暖通替换",
+    "model_type": "fcff_dcf",
+    "base_rev": 5.45,
+    "dist_oe0": 0.684,
+    "fixed_g10": 0.052,
+    "bridge": {
+      "bs_date": "2026-09-30",
+      "cash": 0.043,
+      "min_op_cash": 0.043,
+      "debt": 1.621,
+      "non_op_net": 0.0,
+      "nci": 0.0,
+      "post_bs_outflow": 0.045,
+      "diluted_shares": 0.0345
+    },
+    "scenarios": {
+      "bear": {
+        "prob": 25, "wacc": 0.098, "ke": 0.104, "g": 0.020, "ronic": 0.20, "tax": 0.220, "da_pct": 0.025, "dnwc_pct": 0.10,
+        "rev_growths": [0.01, 0.02, 0.03, 0.035, 0.035, 0.03, 0.03, 0.025, 0.025, 0.02],
+        "ebit_margins": [0.170, 0.172, 0.175, 0.175, 0.175, 0.175, 0.175, 0.173, 0.173, 0.172],
+        "capex_pcts": [0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030]
+      },
+      "base": {
+        "prob": 55, "wacc": 0.093, "ke": 0.099, "g": 0.0275, "ronic": 0.27, "tax": 0.220, "da_pct": 0.025, "dnwc_pct": 0.10,
+        "rev_growths": [0.035, 0.050, 0.055, 0.052, 0.050, 0.045, 0.042, 0.040, 0.038, 0.035],
+        "ebit_margins": [0.186, 0.191, 0.195, 0.197, 0.198, 0.198, 0.198, 0.197, 0.196, 0.195],
+        "capex_pcts": [0.030, 0.029, 0.029, 0.028, 0.028, 0.028, 0.028, 0.027, 0.027, 0.027]
+      },
+      "bull": {
+        "prob": 20, "wacc": 0.090, "ke": 0.095, "g": 0.030, "ronic": 0.32, "tax": 0.215, "da_pct": 0.025, "dnwc_pct": 0.09,
+        "rev_growths": [0.055, 0.075, 0.075, 0.070, 0.065, 0.058, 0.055, 0.050, 0.045, 0.042],
+        "ebit_margins": [0.194, 0.202, 0.208, 0.212, 0.215, 0.215, 0.215, 0.213, 0.212, 0.210],
+        "capex_pcts": [0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028]
+      }
+    },
+    "sentinels": [
+      { "id": "lii-hcs-opm", "priority": "P0", "name": "HCS家用营业利润率", "current": 17.5, "threshold": 16.0, "op": "lt", "unit": "%", "action": "仓位减半并重审直营护城河" },
+      { "id": "lii-nd-ebitda", "priority": "P1", "name": "净债/EBITDA", "current": 1.36, "threshold": 2.2, "op": "gt", "unit": "x", "action": "停止扩仓并复核资本配置" }
+    ]
+  },
+  {
+    "symbol": "CB",
+    "quote_code": "usCB",
+    "name": "Chubb Limited",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "高利率浮存金受益(保险)",
+    "model_type": "insurer_excess_return",
+    "tangible_equity_b": 53.10,
+    "diluted_shares": 0.38937,
+    "bs_date": "2026-09-30",
+    "fixed_g10": 0.055,
+    "scenarios": {
+      "bear": { "prob": 25, "rote1": 0.160, "rote2": 0.150, "rotet": 0.140, "g1": 0.040, "g2": 0.035, "gt": 0.025, "ke": 0.100 },
+      "base": { "prob": 55, "rote1": 0.185, "rote2": 0.175, "rotet": 0.165, "g1": 0.060, "g2": 0.050, "gt": 0.030, "ke": 0.093 },
+      "bull": { "prob": 20, "rote1": 0.205, "rote2": 0.190, "rotet": 0.175, "g1": 0.075, "g2": 0.060, "gt": 0.032, "ke": 0.088 }
+    },
+    "sentinels": [
+      { "id": "cb-cr", "priority": "P0", "name": "财险综合成本率(CR)", "current": 84.1, "threshold": 93.0, "op": "gt", "unit": "%", "action": "核查承保纪律并暂停加仓" }
+    ]
+  },
+  {
+    "symbol": "CPRT",
+    "quote_code": "usCPRT",
+    "name": "Copart",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "北美汽车保有与理赔拍卖",
+    "model_type": "fcff_dcf",
+    "base_rev": 5.45,
+    "dist_oe0": 1.08,
+    "fixed_g10": 0.072,
+    "bridge": {
+      "bs_date": "2026-10-31",
+      "cash": 2.252,
+      "min_op_cash": 0.165,
+      "debt": 0.100,
+      "non_op_net": 0.0,
+      "nci": 0.015,
+      "post_bs_outflow": 0.0,
+      "diluted_shares": 0.9168
+    },
+    "scenarios": {
+      "bear": {
+        "prob": 25, "wacc": 0.097, "ke": 0.097, "g": 0.025, "ronic": 0.20, "tax": 0.220, "da_pct": 0.052, "dnwc_pct": 0.06,
+        "rev_growths": [0.02, 0.03, 0.035, 0.035, 0.035, 0.03, 0.03, 0.028, 0.025, 0.025],
+        "ebit_margins": [0.275, 0.275, 0.278, 0.280, 0.280, 0.278, 0.275, 0.275, 0.272, 0.270],
+        "capex_pcts": [0.075, 0.075, 0.075, 0.075, 0.075, 0.075, 0.075, 0.075, 0.075, 0.075]
+      },
+      "base": {
+        "prob": 55, "wacc": 0.092, "ke": 0.092, "g": 0.030, "ronic": 0.26, "tax": 0.215, "da_pct": 0.050, "dnwc_pct": 0.05,
+        "rev_growths": [0.060, 0.068, 0.068, 0.065, 0.062, 0.058, 0.052, 0.048, 0.045, 0.042],
+        "ebit_margins": [0.295, 0.305, 0.313, 0.320, 0.325, 0.328, 0.330, 0.330, 0.330, 0.330],
+        "capex_pcts": [0.072, 0.070, 0.068, 0.065, 0.063, 0.060, 0.058, 0.058, 0.055, 0.055]
+      },
+      "bull": {
+        "prob": 20, "wacc": 0.089, "ke": 0.089, "g": 0.033, "ronic": 0.30, "tax": 0.210, "da_pct": 0.048, "dnwc_pct": 0.05,
+        "rev_growths": [0.085, 0.095, 0.09, 0.085, 0.08, 0.075, 0.068, 0.062, 0.058, 0.052],
+        "ebit_margins": [0.310, 0.325, 0.335, 0.342, 0.348, 0.352, 0.355, 0.355, 0.355, 0.355],
+        "capex_pcts": [0.065, 0.065, 0.065, 0.065, 0.065, 0.065, 0.065, 0.065, 0.065, 0.065]
+      }
+    },
+    "sentinels": [
+      { "id": "cprt-opm", "priority": "P0", "name": "整合ACV后主业EBIT率", "current": 31.0, "threshold": 28.0, "op": "lt", "unit": "%", "action": "重审IAA竞争与ACV整合损耗" }
+    ]
+  },
+  {
+    "symbol": "AOS",
+    "quote_code": "usAOS",
+    "name": "A.O. Smith",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "北美住宅与商用暖通替换",
+    "model_type": "fcff_dcf",
+    "base_rev": 3.20,
+    "dist_oe0": 0.460,
+    "fixed_g10": 0.044,
+    "one_time_buyback_cash": 0.270,
+    "bridge": {
+      "bs_date": "2026-09-30",
+      "cash": 0.234,
+      "min_op_cash": 0.100,
+      "debt": 0.673,
+      "non_op_net": 0.270,
+      "nci": 0.0,
+      "post_bs_outflow": 0.048,
+      "diluted_shares": 0.1361
+    },
+    "scenarios": {
+      "bear": {
+        "prob": 25, "wacc": 0.097, "ke": 0.100, "g": 0.018, "ronic": 0.18, "tax": 0.240, "da_pct": 0.025, "dnwc_pct": 0.10,
+        "rev_growths": [0.0, 0.015, 0.02, 0.025, 0.025, 0.025, 0.02, 0.02, 0.02, 0.018],
+        "ebit_margins": [0.193, 0.193, 0.193, 0.193, 0.193, 0.190, 0.190, 0.190, 0.188, 0.188],
+        "capex_pcts": [0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028, 0.028]
+      },
+      "base": {
+        "prob": 55, "wacc": 0.092, "ke": 0.095, "g": 0.025, "ronic": 0.25, "tax": 0.240, "da_pct": 0.025, "dnwc_pct": 0.10,
+        "rev_growths": [0.030, 0.045, 0.048, 0.045, 0.043, 0.040, 0.038, 0.035, 0.033, 0.030],
+        "ebit_margins": [0.203, 0.206, 0.209, 0.210, 0.212, 0.212, 0.212, 0.211, 0.210, 0.210],
+        "capex_pcts": [0.027, 0.027, 0.027, 0.027, 0.027, 0.027, 0.027, 0.027, 0.027, 0.027]
+      },
+      "bull": {
+        "prob": 20, "wacc": 0.089, "ke": 0.092, "g": 0.028, "ronic": 0.30, "tax": 0.235, "da_pct": 0.025, "dnwc_pct": 0.09,
+        "rev_growths": [0.05, 0.065, 0.065, 0.06, 0.055, 0.05, 0.048, 0.045, 0.04, 0.038],
+        "ebit_margins": [0.212, 0.218, 0.222, 0.225, 0.226, 0.226, 0.226, 0.224, 0.222, 0.220],
+        "capex_pcts": [0.026, 0.026, 0.026, 0.026, 0.026, 0.026, 0.026, 0.026, 0.026, 0.026]
+      }
+    },
+    "sentinels": [
+      { "id": "aos-na-opm", "priority": "P0", "name": "北美分部EBIT率", "current": 21.0, "threshold": 19.5, "op": "lt", "unit": "%", "action": "重审热水器定价权" }
+    ]
+  },
+  {
+    "symbol": "POOL",
+    "quote_code": "usPOOL",
+    "name": "Pool Corporation",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "北美住宅与商用暖通替换",
+    "model_type": "fcff_dcf",
+    "base_rev": 5.45,
+    "dist_oe0": 0.370,
+    "fixed_g10": 0.060,
+    "bridge": {
+      "bs_date": "2026-09-30",
+      "cash": 0.106,
+      "min_op_cash": 0.106,
+      "debt": 1.167,
+      "non_op_net": 0.0,
+      "nci": 0.0,
+      "post_bs_outflow": 0.047,
+      "diluted_shares": 0.03592
+    },
+    "scenarios": {
+      "bear": {
+        "prob": 25, "wacc": 0.099, "ke": 0.106, "g": 0.020, "ronic": 0.18, "tax": 0.245, "da_pct": 0.010, "dnwc_pct": 0.18,
+        "rev_growths": [0.02, 0.025, 0.03, 0.035, 0.035, 0.035, 0.03, 0.03, 0.025, 0.025],
+        "ebit_margins": [0.102, 0.103, 0.105, 0.106, 0.108, 0.108, 0.108, 0.106, 0.106, 0.105],
+        "capex_pcts": [0.013, 0.013, 0.013, 0.013, 0.013, 0.013, 0.013, 0.013, 0.013, 0.013]
+      },
+      "base": {
+        "prob": 55, "wacc": 0.094, "ke": 0.101, "g": 0.0275, "ronic": 0.24, "tax": 0.245, "da_pct": 0.010, "dnwc_pct": 0.16,
+        "rev_growths": [0.040, 0.055, 0.060, 0.058, 0.055, 0.050, 0.045, 0.042, 0.040, 0.038],
+        "ebit_margins": [0.108, 0.112, 0.116, 0.118, 0.120, 0.120, 0.120, 0.119, 0.118, 0.118],
+        "capex_pcts": [0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012]
+      },
+      "bull": {
+        "prob": 20, "wacc": 0.090, "ke": 0.096, "g": 0.030, "ronic": 0.28, "tax": 0.240, "da_pct": 0.010, "dnwc_pct": 0.15,
+        "rev_growths": [0.06, 0.085, 0.085, 0.08, 0.07, 0.06, 0.055, 0.05, 0.048, 0.045],
+        "ebit_margins": [0.115, 0.123, 0.130, 0.134, 0.136, 0.136, 0.136, 0.135, 0.134, 0.133],
+        "capex_pcts": [0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012, 0.012]
+      }
+    },
+    "sentinels": [
+      { "id": "pool-gm", "priority": "P0", "name": "泳池经销毛利率", "current": 29.0, "threshold": 28.0, "op": "lt", "unit": "%", "action": "核查SRS/HD价格战并减仓" }
+    ]
+  },
+  {
+    "symbol": "SSD",
+    "quote_code": "usSSD",
+    "name": "Simpson Manufacturing",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "北美住宅与商用暖通替换",
+    "model_type": "fcff_dcf",
+    "base_rev": 2.44,
+    "dist_oe0": 0.380,
+    "fixed_g10": 0.050,
+    "bridge": {
+      "bs_date": "2026-09-30",
+      "cash": 0.491,
+      "min_op_cash": 0.075,
+      "debt": 0.305,
+      "non_op_net": 0.0,
+      "nci": 0.0,
+      "post_bs_outflow": 0.012,
+      "diluted_shares": 0.04074
+    },
+    "scenarios": {
+      "bear": {
+        "prob": 25, "wacc": 0.099, "ke": 0.101, "g": 0.020, "ronic": 0.18, "tax": 0.255, "da_pct": 0.040, "dnwc_pct": 0.15,
+        "rev_growths": [0.0, 0.02, 0.025, 0.03, 0.03, 0.03, 0.025, 0.025, 0.02, 0.02],
+        "ebit_margins": [0.185, 0.185, 0.188, 0.188, 0.188, 0.188, 0.185, 0.185, 0.183, 0.182],
+        "capex_pcts": [0.042, 0.042, 0.042, 0.042, 0.042, 0.042, 0.042, 0.042, 0.042, 0.042]
+      },
+      "base": {
+        "prob": 55, "wacc": 0.094, "ke": 0.096, "g": 0.0275, "ronic": 0.24, "tax": 0.255, "da_pct": 0.040, "dnwc_pct": 0.14,
+        "rev_growths": [0.035, 0.055, 0.060, 0.058, 0.052, 0.048, 0.045, 0.042, 0.040, 0.038],
+        "ebit_margins": [0.203, 0.207, 0.210, 0.212, 0.212, 0.212, 0.212, 0.210, 0.210, 0.208],
+        "capex_pcts": [0.041, 0.041, 0.041, 0.041, 0.041, 0.041, 0.041, 0.041, 0.041, 0.041]
+      },
+      "bull": {
+        "prob": 20, "wacc": 0.091, "ke": 0.093, "g": 0.030, "ronic": 0.28, "tax": 0.250, "da_pct": 0.040, "dnwc_pct": 0.13,
+        "rev_growths": [0.06, 0.085, 0.085, 0.075, 0.07, 0.06, 0.055, 0.05, 0.045, 0.042],
+        "ebit_margins": [0.212, 0.220, 0.225, 0.228, 0.228, 0.228, 0.226, 0.225, 0.223, 0.222],
+        "capex_pcts": [0.040, 0.040, 0.040, 0.040, 0.040, 0.040, 0.040, 0.040, 0.040, 0.040]
+      }
+    },
+    "sentinels": [
+      { "id": "ssd-opm", "priority": "P0", "name": "核心营业利润率(剔卖地)", "current": 20.5, "threshold": 18.0, "op": "lt", "unit": "%", "action": "重审北美建筑连接件定价权" }
+    ]
+  },
+  {
+    "symbol": "RMD",
+    "quote_code": "usRMD",
+    "name": "ResMed",
+    "market": "US",
+    "currency": "USD",
+    "business_type": "compounder",
+    "ai_wall": "L0",
+    "moat_direction": "stable",
+    "real_factor": "全球睡眠医疗耗材",
+    "model_type": "fcff_dcf",
+    "base_rev": 5.51,
+    "dist_oe0": 1.38,
+    "fixed_g10": 0.065,
+    "bridge": {
+      "bs_date": "2026-09-30",
+      "cash": 1.011,
+      "min_op_cash": 0.165,
+      "debt": 0.410,
+      "non_op_net": 0.0,
+      "nci": 0.0,
+      "post_bs_outflow": 0.085,
+      "diluted_shares": 0.1415
+    },
+    "scenarios": {
+      "bear": {
+        "prob": 25, "wacc": 0.096, "ke": 0.098, "g": 0.020, "ronic": 0.22, "tax": 0.210, "da_pct": 0.034, "dnwc_pct": 0.12,
+        "rev_growths": [0.03, 0.03, 0.025, 0.025, 0.02, 0.02, 0.02, 0.02, 0.015, 0.015],
+        "ebit_margins": [0.325, 0.320, 0.315, 0.310, 0.310, 0.305, 0.305, 0.300, 0.300, 0.300],
+        "capex_pcts": [0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032]
+      },
+      "base": {
+        "prob": 55, "wacc": 0.091, "ke": 0.093, "g": 0.030, "ronic": 0.30, "tax": 0.205, "da_pct": 0.034, "dnwc_pct": 0.10,
+        "rev_growths": [0.070, 0.070, 0.068, 0.065, 0.062, 0.058, 0.052, 0.048, 0.045, 0.042],
+        "ebit_margins": [0.340, 0.345, 0.348, 0.350, 0.352, 0.352, 0.352, 0.350, 0.350, 0.348],
+        "capex_pcts": [0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030, 0.030]
+      },
+      "bull": {
+        "prob": 20, "wacc": 0.088, "ke": 0.090, "g": 0.033, "ronic": 0.35, "tax": 0.200, "da_pct": 0.033, "dnwc_pct": 0.09,
+        "rev_growths": [0.09, 0.095, 0.09, 0.085, 0.08, 0.075, 0.07, 0.06, 0.055, 0.05],
+        "ebit_margins": [0.350, 0.360, 0.365, 0.370, 0.372, 0.375, 0.375, 0.372, 0.372, 0.370],
+        "capex_pcts": [0.029, 0.029, 0.029, 0.029, 0.029, 0.029, 0.029, 0.029, 0.029, 0.029]
+      }
+    },
+    "sentinels": [
+      { "id": "rmd-gm", "priority": "P0", "name": "毛利率(防GLP-1需求衰减)", "current": 62.5, "threshold": 59.0, "op": "lt", "unit": "%", "action": "重审GLP-1对新增CPAP渗透冲击" }
+    ]
+  }
+]

@@ -1,0 +1,233 @@
+import { solveBisection } from '../lib/bisection.js'
+import {
+  clamp,
+  round,
+  now,
+  policy,
+  fallbackMacro,
+  type Target,
+  type OE,
+  type FCFF,
+  type Insurer,
+} from './model.js'
+
+export const elapsedYears = (from: string, date: string) =>
+  clamp((Date.parse(date) - Date.parse(from)) / 31557600000 || 0, 0, 1)
+const discount = (cash: number, rate: number, time: number) => cash / (1 + rate) ** time
+function enterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s: FCFF, date: string, override?: number) {
+  const r = override ?? s.wacc
+  const b = t.bridge
+  const report = s.report
+  let revenue = t.base_rev,
+    pv = report ? discount(report.stubFlow, r, report.stubPeriod) : 0,
+    nopat = 0
+  for (const [i, growth] of s.rev_growths.entries()) {
+    const prior = revenue
+    revenue *= 1 + growth
+    const ebit = revenue * s.ebit_margins[i]
+    nopat = report && ebit < 0 ? ebit : ebit * (1 - s.tax)
+    const nwc = (revenue - prior) * s.dnwc_pct
+    const flow =
+      nopat +
+      revenue * s.da_pct -
+      revenue * s.capex_pcts[i] -
+      (report ? nwc + revenue * report.extra[i] : Math.max(0, nwc))
+    pv += discount(flow, r, report?.periods[i] ?? i + 0.5)
+  }
+  if (report) {
+    const tv = Math.max(0, (nopat * (1 + s.g) * (1 - clamp(s.g / s.ronic, 0, 0.95))) / Math.max(0.005, r - s.g))
+    const equity = pv + discount(tv, r, 10 + report.stub) + report.bridgeDelta + b.non_op_net - report.nonOp
+    return (Math.max(0, equity) * (1 + (override ?? s.ke)) ** elapsedYears(b.bs_date, date)) / report.shares
+  }
+  pv += discount((nopat * (1 + s.g) * (1 - s.g / s.ronic)) / (r - s.g), r, 10)
+  return (
+    (pv * (1 + r) ** elapsedYears(b.bs_date, date) +
+      Math.max(0, b.cash - b.min_op_cash) -
+      b.debt +
+      b.non_op_net -
+      b.nci -
+      b.post_bs_outflow) /
+    b.diluted_shares
+  )
+}
+function financial(
+  t: Extract<Target, { model_type: 'insurer_excess_return' }>,
+  s: Insurer,
+  date: string,
+  r = s.ke,
+) {
+  let capital = t.tangible_equity_b,
+    pv = 0
+  for (let i = 0; i < 10; i++) {
+    const growth = i < 5 ? s.g1 : s.g2,
+      rote = i < 5 ? s.rote1 : s.rote2
+    pv += discount(capital * (rote - growth), r, i + 0.5)
+    capital *= 1 + growth
+  }
+  pv += discount((capital * (s.rotet - s.gt)) / (r - s.gt), r, 10)
+  return (pv * (1 + r) ** elapsedYears(t.bs_date, date)) / t.diluted_shares
+}
+export function owner(o: OE, r: number, fx = 1) {
+  let earnings = o.oe0_b * fx,
+    pv = 0
+  for (let i = 0; i < 10; i++) {
+    earnings *= 1 + (i < 5 ? o.g1_5 : o.g6_10)
+    pv += discount(earnings * (1 - o.reinv_drag), r, i + 0.5)
+  }
+  pv += discount((earnings * (1 + o.gt) * (1 - o.reinv_drag)) / (r - o.gt), r, 10)
+  return (pv + o.excess_cash_b * fx) / o.diluted_shares_b
+}
+function projection(t: Target, price: number, date: string, hkd: number) {
+  if (t.model_type === 'fcff_dcf') {
+    const { base, bear, bull } = t.scenarios,
+      cap = price * t.bridge.diluted_shares
+    return {
+      value: (r?: number) => enterprise(t, base, date, r),
+      bear: enterprise(t, bear, date),
+      bull: enterprise(t, bull, date),
+      hurdle: base.wacc,
+      g: base.g,
+      growth: t.fixed_g10,
+      yield: t.dist_oe0 / Math.max(cap - (t.one_time_buyback_cash || 0), cap * 0.5),
+    }
+  }
+  if (t.model_type === 'insurer_excess_return') {
+    const { base, bear, bull } = t.scenarios
+    return {
+      value: (r = base.ke) => financial(t, base, date, r),
+      bear: financial(t, bear, date),
+      bull: financial(t, bull, date),
+      hurdle: base.ke,
+      g: base.gt,
+      growth: t.fixed_g10,
+      yield: (t.tangible_equity_b * (base.rote1 - base.g1)) / (price * t.diluted_shares),
+    }
+  }
+  const o = t.oe_params,
+    fx = t.currency === 'HKD' ? 1 / hkd : 1
+  const raw = owner(o, o.ke_base, fx),
+    scale = raw > 0 ? (o.workspace_base_anchor || raw) / raw : 1
+  const bear =
+    o.workspace_bear_anchor ||
+    owner(
+      {
+        ...o,
+        oe0_b: o.oe0_b * 0.85,
+        g1_5: Math.max(0, o.g1_5 - 0.025),
+        g6_10: Math.max(0, o.g6_10 - 0.015),
+        gt: Math.max(0.015, o.gt - 0.005),
+      },
+      o.ke_bear,
+      fx,
+    ) * scale
+  const bull =
+    o.workspace_bull_anchor ||
+    owner({ ...o, g1_5: o.g1_5 + 0.015, g6_10: o.g6_10 + 0.01 }, o.ke_bull, fx) * scale
+  return {
+    value: (r = o.ke_base) => owner(o, r, fx) * scale,
+    bear,
+    bull,
+    hurdle: o.ke_base,
+    g: o.gt,
+    growth: o.fixed_g10,
+    yield: (o.oe0_b * fx * (1 - o.reinv_drag)) / (price * o.diluted_shares_b),
+  }
+}
+
+export const gateNames = {
+  GATE_2_ADD_CORE: 'Gate 2 重仓',
+  GATE_1_STARTER: 'Gate 1 观察',
+  WATCHLIST: '等待',
+  VETO: '一票否决',
+}
+export type Gate = keyof typeof gateNames
+export function evaluate(t: Target, price: number, macro = fallbackMacro, date = now().slice(0, 10)) {
+  if (!Number.isFinite(price) || price <= 0) throw Error('价格必须为正数')
+  const p = projection(t, price, date, macro.hkd_cny),
+    base = p.value()
+  const { gate1_starter: g1, gate2_add_core: g2 } = policy.two_gate_policy
+  const low = p.g + 0.005
+  // Legacy screen clips implied returns to the solver bounds. Expose clipping explicitly.
+  const solved = solveBisection(p.value, price, low, 0.35, false, 60, 0)
+  const rate = solved ?? (price > p.value(low) ? low : 0.35)
+  const irr = rate * 100,
+    fixed = ((1 + p.growth) * (1 + p.yield) - 1) * 100,
+    mos = base > 0 ? (1 - price / base) * 100 : -100
+  const compound = t.business_type === 'compounder'
+  const minMos = compound ? g2.min_mos_pct_compounder : g2.min_mos_pct_non_compounder
+  const first = g1.allowed_business_types.includes(t.business_type)
+  const secondValue = compound
+    ? irr >= g2.min_strict_perp_irr_pct || mos >= minMos
+    : irr >= g2.min_strict_perp_irr_pct && mos >= minMos
+  let gate: Gate = 'WATCHLIST'
+  if (!g2.allowed_ai_wall_levels.includes(t.ai_wall)) gate = 'VETO'
+  else if (
+    g2.allowed_business_types.includes(t.business_type) &&
+    secondValue &&
+    fixed >= g2.min_fixed_mult_10y_irr_pct
+  )
+    gate = 'GATE_2_ADD_CORE'
+  else if (
+    first &&
+    g1.allowed_ai_wall_levels.includes(t.ai_wall) &&
+    mos >= g1.min_mos_pct &&
+    irr >= g1.min_strict_perp_irr_pct &&
+    fixed >= g1.min_fixed_mult_10y_irr_pct
+  )
+    gate = 'GATE_1_STARTER'
+  const probs =
+    t.model_type === 'oe_anchor'
+      ? (t.oe_params.probabilities ?? [25, 55, 20])
+      : [t.scenarios.bear.prob, t.scenarios.base.prob, t.scenarios.bull.prob]
+  const notes = t.analysis_notes,
+    risks = notes.filter((n) => /预警|周期|L2/.test(n))
+  const verdict =
+    t.ai_wall === 'L3'
+      ? '初估否决(L3)'
+      : round(mos) >= -5 && round(irr) >= 9
+        ? t.ai_wall === 'L2' || notes.some((n) => n.includes('周期'))
+          ? '折价待排雷'
+          : '初估值得精算'
+        : round(mos) >= -20
+          ? '待附注复核'
+          : '初估偏贵'
+  const result = {
+    symbol: t.symbol,
+    name: t.name,
+    market: t.market,
+    currency: t.currency,
+    quote_code: t.quote_code,
+    model_type: t.model_type,
+    source: t.source,
+    business_type: t.business_type,
+    ai_wall: t.ai_wall,
+    real_factor: t.real_factor,
+    review_status: t.review_status,
+    flag_count: risks.length,
+    price: round(price),
+    bear_val: round(p.bear),
+    base_val: round(base),
+    bull_val: round(p.bull),
+    pw_val: round(p.bear * (probs[0] / 100) + base * (probs[1] / 100) + p.bull * (probs[2] / 100)),
+    probabilities: probs,
+    mos_pct: round(mos),
+    strict_perp_irr_pct: round(irr),
+    irr_bound: solved === null ? (rate === low ? '≤' : '≥') : '',
+    fixed_mult_irr_pct: round(fixed),
+    hurdle_rate_pct: round(p.hurdle * 100),
+    excess_irr_over_wacc_pct: round((rate - p.hurdle) * 100),
+    bear_downside_pct: round((p.bear / price - 1) * 100, 1),
+    gate1_price: first
+      ? round(Math.min(base * (1 - g1.min_mos_pct / 100), p.value(g1.min_strict_perp_irr_pct / 100)))
+      : null,
+    gate2_price: round(
+      (compound ? Math.max : Math.min)(base * (1 - minMos / 100), p.value(g2.min_strict_perp_irr_pct / 100)),
+    ),
+    gate_status: gate,
+    draft_verdict: t.review_status === 'draft' ? verdict : undefined,
+  }
+  if (Object.values(result).some((v) => typeof v === 'number' && !Number.isFinite(v)))
+    throw Error(t.symbol + ' 的估值参数无效')
+  return result
+}
+export type Evaluation = ReturnType<typeof evaluate>

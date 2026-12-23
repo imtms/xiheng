@@ -1,0 +1,373 @@
+import { useState, useEffect } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  LayoutDashboard,
+  BookOpen,
+  ScanSearch,
+  ClipboardList,
+  Layers,
+  ShieldCheck,
+  Send,
+  Bell,
+  Moon,
+  Sun,
+  RefreshCw,
+  Clock3,
+  Plus,
+  X,
+  ChartNoAxesCombined,
+} from 'lucide-react'
+import { symbolKey } from '../screener/model.js'
+import type { Detail } from '../screener/service.js'
+import type { Monitor } from '../screener/portfolio.js'
+import {
+  api,
+  convertible,
+  errorText,
+  Modal,
+  num,
+  pct,
+  type Add,
+  type Listing,
+  type Saved,
+  type Admin,
+} from './common.js'
+import { Home, Ladder, Risk } from './portfolio.js'
+import { Library, Scanner, Publishing } from './sources.js'
+import { Research } from './research.js'
+import './styles.css'
+
+const nav = [
+  ['home', '研究总览', LayoutDashboard],
+  ['library', '析衡标的库', BookOpen],
+  ['scan', '市场扫描', ScanSearch],
+  ['draft', '候选研究', ClipboardList],
+  ['verified', '终审阶梯', Layers],
+  ['risk', '风险监控', ShieldCheck],
+  ['admin', '分析与发布', Send],
+] as const
+const current = () => nav.find(([id]) => id === location.hash.slice(1)) || nav[0]
+type Bark = { configured: boolean; target: string; alerts: { title: string; body: string }[] }
+function Notifications({ close }: { close: () => void }) {
+  const [data, setData] = useState<Bark>(),
+    [message, setMessage] = useState(''),
+    [busy, setBusy] = useState(false)
+  useEffect(() => {
+    api<Bark>('bark/preview')
+      .then(setData)
+      .catch((e) => setMessage(errorText(e)))
+  }, [])
+  async function test(dry_run: boolean) {
+    if (!dry_run && !confirm('发送一条真实的 Bark 测试推送？')) return
+    setBusy(true)
+    try {
+      const r = await api<{ payload: object }>('bark/test', { dry_run })
+      setMessage(dry_run ? JSON.stringify(r.payload, null, 2) : '已送达')
+    } catch (e) {
+      setMessage(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Modal close={close} id="bark-dialog" title="Bark 通知">
+      <section>
+        <p>{!data ? '加载中…' : data.configured ? data.target : '未配置 BARK_WEBHOOK_URL，可预览通知内容。'}</p>
+        <small>以下为终审全量预览。自动去重仅在运行通知命令时生效。</small>
+        {data?.alerts.map((a) => (
+          <article key={a.title}>
+            <b>{a.title}</b>
+            <pre>{a.body}</pre>
+          </article>
+        ))}
+        {!data?.alerts.length && <p>暂无提醒</p>}
+      </section>
+      {message && <pre role="status">{message}</pre>}
+      <footer>
+        <button disabled={busy} onClick={() => test(true)}>
+          预览测试内容
+        </button>
+        <button className="primary" disabled={busy || !data?.configured} onClick={() => test(false)}>
+          发送测试推送
+        </button>
+      </footer>
+    </Modal>
+  )
+}
+function App() {
+  const [[view, title], setTitle] = useState(current)
+  const [dark, setDark] = useState(() => localStorage.getItem('xh-theme') === 'dark'),
+    [data, setData] = useState<Monitor>(),
+    [admin, setAdmin] = useState<Admin>({ targets: [], pendingDeletions: [] }),
+    [reports, setReports] = useState<Listing[]>([])
+  const [notice, setNotice] = useState(''),
+    [busy, setBusy] = useState(''),
+    [dialog, setDialog] = useState<'add' | 'bark' | Detail>(),
+    [symbol, setSymbol] = useState(''),
+    [localError, setLocalError] = useState('')
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+    localStorage.setItem('xh-theme', dark ? 'dark' : 'light')
+  }, [dark])
+  async function reload() {
+    const [tasks, manifest] = await Promise.all([
+      api<Admin>('admin/targets'),
+      api<{ targets: Listing[] }>('reports'),
+    ])
+    setAdmin(tasks)
+    setReports(manifest.targets)
+  }
+  const load = () =>
+    api<Monitor>('monitor')
+      .then(setData)
+      .catch((e) => setNotice(errorText(e)))
+  useEffect(() => {
+    load()
+    reload().catch((e) => setNotice(errorText(e)))
+    const hash = () => {
+      setTitle(current())
+      setNotice('')
+      window.scrollTo(0, 0)
+    }
+    window.addEventListener('hashchange', hash)
+    return () => window.removeEventListener('hashchange', hash)
+  }, [])
+  const running = admin.targets.some((t) => t.status === 'analyzing')
+  useEffect(() => {
+    if (!running && view !== 'admin') return
+    const timer = setInterval(() => reload().catch((e) => setNotice(errorText(e))), 5000)
+    return () => clearInterval(timer)
+  }, [running, view])
+  const existing = new Set(data ? [...data.ranked, ...data.draft_ranked].map((r) => r.symbol) : [])
+  const matching = reports.find((r) => symbolKey(r.symbol) === symbolKey(symbol))
+  const found = existing.has(symbolKey(symbol))
+  const close = () => {
+    setDialog(undefined)
+    setLocalError('')
+  }
+  const saved: Saved = (data, text) => {
+    setData(data)
+    close()
+    setNotice(text)
+  }
+  async function action(label: string, fn: () => Promise<void>) {
+    if (busy) return
+    setBusy(label)
+    setLocalError('')
+    setNotice('')
+    try {
+      await fn()
+    } catch (e) {
+      if (dialog === 'add') setLocalError(errorText(e))
+      else setNotice(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+  const open = (s: string) =>
+    action('正在读取研究…', async () => setDialog(await api<Detail>('target/' + encodeURIComponent(s))))
+  const add: Add = (s, source) => {
+    if (existing.has(symbolKey(s))) return open(s)
+    action('正在生成候选草稿…', async () => {
+      const next = await api<Monitor>('watchlist/add', { symbol: s, source })
+      setData(next)
+      setSymbol('')
+      setDialog(await api<Detail>('target/' + encodeURIComponent(s)))
+    })
+  }
+  const props = { existing, open, add, busy: !!busy }
+  const counts: Record<string, number> = {
+    library: reports.length,
+    draft: data?.draft_ranked.length || 0,
+    verified: data?.ranked.length || 0,
+    risk: data?.sentinels.filter((x) => x.breached).length || 0,
+  }
+  const macro = data && (
+    <>
+      <h4>宏观参数</h4>
+      {[
+        ['美债 10Y', pct(data.macro.us_10y_rf * 100)],
+        ['中债 10Y', pct(data.macro.cn_10y_rf * 100)],
+        ['USD / CNY', num(data.macro.usd_cny, 4)],
+        ['HKD / CNY', num(data.macro.hkd_cny, 4)],
+      ].map(([k, x]) => (
+        <div className="between" key={k}>
+          {k}
+          <b>{x}</b>
+        </div>
+      ))}
+    </>
+  )
+  return (
+    <>
+      <aside>
+        <a href="#home" className="brand">
+          <ChartNoAxesCombined size={37} />
+          <span>
+            析衡 <b>研究后台</b>
+          </span>
+        </a>
+        <nav>
+          {nav.map(([id, name, Icon]) => (
+            <a key={id} id={'tab-' + id} aria-current={view === id ? 'page' : undefined} href={'#' + id}>
+              <Icon />
+              {name}
+              {counts[id] > 0 && <b>{counts[id]}</b>}
+            </a>
+          ))}
+        </nav>
+        <div id="macro">{macro}</div>
+        <div className="utilities">
+          <button aria-label="Bark 通知" onClick={() => setDialog('bark')}>
+            <Bell />
+            <span>Bark 通知</span>
+          </button>
+          <button aria-label="切换主题" onClick={() => setDark(!dark)}>
+            {dark ? <Sun /> : <Moon />}
+            <span>{dark ? '浅色' : '深色'}模式</span>
+          </button>
+        </div>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <h1>{title}</h1>
+            <div id="updated">
+              <Clock3 />
+              行情快照 · {data?.generated_at || '尚未刷新'}
+            </div>
+          </div>
+          <div className="actions">
+            <button
+              aria-label="刷新行情"
+              id="btn-refresh-monitor"
+              disabled={!!busy}
+              onClick={() =>
+                action('正在获取行情与宏观参数…', async () => {
+                  setData(await api<Monitor>('refresh', {}))
+                  setNotice('已刷新行情，财报与研究假设保持不变')
+                })
+              }
+            >
+              <RefreshCw />
+              <span>刷新行情</span>
+            </button>
+            <button
+              className="primary"
+              disabled={!!busy}
+              onClick={() => {
+                setSymbol('')
+                setLocalError('')
+                setDialog('add')
+              }}
+            >
+              <Plus />
+              添加标的
+            </button>
+          </div>
+        </header>
+        {(notice || busy) && (
+          <div id="notice" className="watch" role="status">
+            {busy || notice}
+            {!busy && (
+              <button className="icon" aria-label="关闭提示" onClick={() => setNotice('')}>
+                <X />
+              </button>
+            )}
+          </div>
+        )}
+        <div id="view" key={view}>
+          {data?.warning && <div className="callout watch">{data.warning}</div>}
+          {!!data?.missing.length && (
+            <div className="callout watch">
+              缺少 {data.missing.length} 只行情，请刷新后查看 · {data.missing.join('、')}
+            </div>
+          )}
+          {view === 'library' ? (
+            <Library reports={reports} {...props} />
+          ) : view === 'admin' ? (
+            <Publishing admin={admin} reload={reload} />
+          ) : view === 'scan' ? (
+            <Scanner {...props} />
+          ) : !data ? (
+            <div className="empty">
+              <button onClick={load}>重新读取快照</button>
+            </div>
+          ) : view === 'home' ? (
+            <Home data={data} open={open} count={reports.length} />
+          ) : view === 'risk' ? (
+            <Risk data={data} open={open} />
+          ) : (
+            <Ladder
+              rows={view === 'draft' ? data.draft_ranked : data.ranked}
+              draft={view === 'draft'}
+              open={open}
+            />
+          )}
+          {view === 'home' && <div className="card mobile-macro">{macro}</div>}
+        </div>
+      </main>
+      {dialog === 'bark' ? (
+        <Notifications close={close} />
+      ) : dialog === 'add' ? (
+        <Modal
+          id="add-dialog"
+          title="添加研究标的"
+          close={() => {
+            if (!busy) close()
+          }}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              add(symbol, matching && convertible(matching) ? 'report' : 'live')
+            }}
+          >
+            <section>
+              <label>
+                证券代码
+                <input
+                  autoFocus
+                  required
+                  maxLength={24}
+                  placeholder="AAPL、600519.SH 或 0700.HK"
+                  value={symbol}
+                  onChange={(e) => {
+                    setSymbol(e.target.value.trim().toUpperCase())
+                    setLocalError('')
+                  }}
+                />
+              </label>
+              <p>
+                {found
+                  ? '已有研究记录，将直接打开。'
+                  : matching && convertible(matching)
+                    ? matching.name + ' · 可从析衡严格 DCF 带入历史假设。'
+                    : '输入美股或 A 股代码获取公开财报。港股需有可用的析衡严格 DCF。'}
+              </p>
+              <small>新标的先进入私人候选池，不调用付费模型。</small>
+              {(localError || busy) && (
+                <p className="negative" role="status">
+                  {busy || localError}
+                </p>
+              )}
+            </section>
+            <footer>
+              {!found && matching && convertible(matching) && !symbol.endsWith('.HK') && (
+                <button type="button" disabled={!!busy} onClick={() => add(symbol, 'live')}>
+                  拉取最新财报
+                </button>
+              )}
+              <button className="primary" disabled={!!busy}>
+                {found ? '打开研究' : matching && convertible(matching) ? '从报告带入' : '拉取财报建模'}
+              </button>
+            </footer>
+          </form>
+        </Modal>
+      ) : (
+        dialog && <Research detail={dialog} saved={saved} close={close} />
+      )}
+    </>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)
