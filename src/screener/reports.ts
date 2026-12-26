@@ -116,11 +116,16 @@ export function fromReport(report: Report) {
       op: k.trigger === 'below' ? 'lt' : 'gt',
     })
   }
+  const cbNotes = (bridge.convertibles || []).map(
+    (cb) => `可转债 ${cb.label}：${cb.status === 'converted' ? '按转股稀释处理' : '按债务保留'}（行权价 ${cb.conversionPriceTrading}）`,
+  )
+  const leaseNote = `租赁口径：${bridge.leaseAccountingMode === 'capitalized_ifrs16' ? 'IFRS 16 资本化（已扣经营租赁负债）' : '现金租金计入 EBIT（不重复扣租赁负债）'}`
   return targetSchema.parse({
     ...identity,
     name: company.name,
     currency,
     model_type: 'fcff_dcf',
+    evidence_tier: 'xiheng_report',
     sector: company.sector,
     report_symbol: company.symbol,
     report_date: d.valuationDate,
@@ -148,6 +153,8 @@ export function fromReport(report: Report) {
     sentinels,
     analysis_notes: [
       `来自析衡 ${d.valuationDate} 严格 DCF，按报告汇率折为 ${currency}，沿用各情景股本与权益调整。原报表舍入、估值日期变化会产生差异。`,
+      leaseNote,
+      ...cbNotes,
       '复核提示：恒定倍数暂用首年非负 FCFF 与十年营收复合增速（上限 12%）估算。请校准可分配盈余与长期增速，复核商业模式、AI 防御和因子。',
       ...(recover ? ['报告汇率精度不足，使用报告两种币种的每股价值比率近似还原。'] : []),
       ...d.auditWarnings,

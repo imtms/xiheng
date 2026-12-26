@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   LayoutDashboard,
@@ -105,10 +105,26 @@ function App() {
     [dialog, setDialog] = useState<'add' | 'bark' | Detail>(),
     [symbol, setSymbol] = useState(''),
     [localError, setLocalError] = useState('')
+  const autoRefreshed = useRef(false)
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light'
     localStorage.setItem('xh-theme', dark ? 'dark' : 'light')
   }, [dark])
+  // Auto-refresh stale quotes silently once when opening the workbench (>15 min old).
+  useEffect(() => {
+    if (!data || autoRefreshed.current) return
+    const ts = data.generated_at ? Date.parse(data.generated_at.replace(' ', 'T') + '+08:00') : 0
+    if (ts && Date.now() - ts < 15 * 60_000) {
+      autoRefreshed.current = true
+      return
+    }
+    autoRefreshed.current = true
+    api<Monitor>('refresh', {})
+      .then((next) => setData(next))
+      .catch(() => {
+        /* Silent fallback to cached snapshot when offline */
+      })
+  }, [data])
   async function reload() {
     const [tasks, manifest] = await Promise.all([
       api<Admin>('admin/targets'),
@@ -175,7 +191,16 @@ function App() {
       setDialog(await api<Detail>('target/' + encodeURIComponent(s)))
     })
   }
-  const props = { existing, open, add, busy: !!busy }
+  const props = {
+    existing,
+    open,
+    add,
+    busy: !!busy,
+    onMonitor: (next: Monitor, msg: string) => {
+      setData(next)
+      setNotice(msg)
+    },
+  }
   const counts: Record<string, number> = {
     library: reports.length,
     draft: data?.draft_ranked.length || 0,
@@ -294,7 +319,14 @@ function App() {
               <button onClick={load}>重新读取快照</button>
             </div>
           ) : view === 'home' ? (
-            <Home data={data} open={open} count={reports.length} />
+            <Home
+              data={data}
+              open={open}
+              count={reports.length}
+              reports={reports}
+              admin={admin}
+              onMonitor={props.onMonitor}
+            />
           ) : view === 'risk' ? (
             <Risk data={data} open={open} />
           ) : (
@@ -343,7 +375,7 @@ function App() {
                   ? '已有研究记录，将直接打开。'
                   : matching && convertible(matching)
                     ? matching.name + ' · 可从析衡严格 DCF 带入历史假设。'
-                    : '输入美股或 A 股代码获取公开财报。港股需有可用的析衡严格 DCF。'}
+                    : '输入美股、A 股或港股代码获取公开财报（美股支持 US-GAAP 与 20-F IFRS，港股支持东方财富财报或析衡严格 DCF）。'}
               </p>
               <small>新标的先进入私人候选池，不调用付费模型。</small>
               {(localError || busy) && (
@@ -353,7 +385,7 @@ function App() {
               )}
             </section>
             <footer>
-              {!found && matching && convertible(matching) && !symbol.endsWith('.HK') && (
+              {!found && matching && convertible(matching) && (
                 <button type="button" disabled={!!busy} onClick={() => add(symbol, 'live')}>
                   拉取最新财报
                 </button>

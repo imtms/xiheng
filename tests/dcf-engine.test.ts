@@ -176,6 +176,8 @@ describe('strict FCFF DCF deterministic engine', () => {
 
     assert.ok(result.reverseDcf !== null)
     assert.ok(result.reverseDcf.impliedIrrPct !== null && result.reverseDcf.impliedIrrPct > 4)
+    assert.ok(result.reverseDcf.implied10yRevCagrPct !== null && Number.isFinite(result.reverseDcf.implied10yRevCagrPct))
+    assert.ok(result.reverseDcf.summary.includes('十年营收复合增速'))
 
     assert.ok(result.sensitivity !== null)
     assert.equal(result.sensitivity.rows.length, 5)

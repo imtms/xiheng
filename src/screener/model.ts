@@ -25,8 +25,19 @@ const sentinel = z.object({
   threshold: n,
   unit: z.string(),
   action: z.string(),
+  auto_metric: z.enum(['pe', 'pb', 'opm_pct', 'fcf_to_ni_pct', 'nd_ebitda', 'roe_pct', 'rote_pct']).optional(),
 })
 export type Sentinel = z.infer<typeof sentinel>
+export const externalRatingSchema = z.object({
+  source: z.string().default('Morningstar'),
+  star_rating: z.number().int().min(1).max(5).optional(),
+  moat: z.enum(['Wide', 'Narrow', 'None']).optional(),
+  fair_value: positive.optional(),
+  updated_at: z.string().optional(),
+})
+export type ExternalRating = z.infer<typeof externalRatingSchema>
+export const evidenceTier = z.enum(['audited_preset', 'xiheng_report', 'auto_screen'])
+export type EvidenceTier = z.infer<typeof evidenceTier>
 export const modelNames = {
   fcff_dcf: '企业自由现金流',
   insurer_excess_return: '超额收益',
@@ -71,7 +82,9 @@ export const common = z.object({
   analysis_notes: z.array(z.string()).default([]),
   sentinels: z.array(sentinel).default([]),
   forensic_summary: z.record(z.string(), z.union([n, z.string(), z.null()])).optional(),
-  financial_source: z.enum(['SEC', '东方财富']).optional(),
+  financial_source: z.enum(['SEC', 'SEC-IFRS', '东方财富', '东方财富港股']).optional(),
+  evidence_tier: evidenceTier.optional(),
+  external_rating: externalRatingSchema.optional(),
   sector: z.string().optional(),
   report_symbol: z.string().optional(),
   report_date: z.string().optional(),

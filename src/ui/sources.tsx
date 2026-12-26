@@ -18,16 +18,40 @@ import {
   type Admin,
 } from './common.js'
 
-export type Actions = { existing: Set<string>; open: Open; add: Add; busy: boolean }
-export function Library({ reports, existing, open, add, busy }: { reports: Listing[] } & Actions) {
+import type { Monitor } from '../screener/portfolio.js'
+export type Actions = {
+  existing: Set<string>
+  open: Open
+  add: Add
+  busy: boolean
+  onMonitor?: (next: Monitor, msg: string) => void
+}
+export function Library({ reports, existing, open, add, busy, onMonitor }: { reports: Listing[] } & Actions) {
+  const [syncing, setSyncing] = useState(false)
   const known = (r: Listing) => existing.has(symbolKey(r.symbol))
+  const unimportedCount = reports.filter((r) => !known(r) && convertible(r)).length
+  async function syncAll() {
+    if (syncing) return
+    setSyncing(true)
+    try {
+      const res = await api<{ imported: string[]; updated: string[]; monitor: Monitor }>('reports/sync-all', {})
+      onMonitor?.(res.monitor, `已一键同步：新带入 ${res.imported.length} 只，更新 ${res.updated.length} 只`)
+    } finally {
+      setSyncing(false)
+    }
+  }
   return (
     <Table
       rows={reports}
       title={
-        <div className="head">
-          <h2>析衡报告</h2>
-          <small>分析日快照 · 带入后生成私人草稿</small>
+        <div className="head between wrap">
+          <div>
+            <h2>析衡报告</h2>
+            <small>带入时自动拉取实时行情 · 保留人工校准</small>
+          </div>
+          <button className="primary" disabled={busy || syncing} onClick={syncAll}>
+            {syncing ? '正在同步…' : `一键同步新/更新报告${unimportedCount ? ` (${unimportedCount})` : ''}`}
+          </button>
         </div>
       }
       filters={{
@@ -74,16 +98,61 @@ export function Library({ reports, existing, open, add, busy }: { reports: Listi
   )
 }
 type Job = { running: boolean; done: number; total: number; error: string }
-export function Scanner({ existing, open, add, busy }: Actions) {
+export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
   const [scan, setScan] = useState<Scan | null>(null),
     [job, setJob] = useState<Job>(),
     [error, setError] = useState(''),
-    [waiting, setWaiting] = useState(false)
+    [waiting, setWaiting] = useState(false),
+    [ratingMsg, setRatingMsg] = useState(''),
+    [queueMsg, setQueueMsg] = useState('')
   async function load() {
     const data = await api<{ scan: Scan | null; job: Job }>('scan')
     setScan(data.scan)
     setJob(data.job)
     setError('')
+  }
+  async function batchImport() {
+    setQueueMsg('正在批量导入低估候选…')
+    try {
+      const res = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', { limit: 5 })
+      if (res.added.length) {
+        onMonitor?.(res.monitor, `已一键导入 ${res.added.length} 只低估候选：${res.added.join('、')}`)
+        setQueueMsg(`已一键导入 ${res.added.length} 只：${res.added.join('、')}`)
+      } else {
+        setQueueMsg('本次扫描暂无新的「初估值得精算」未入池标的')
+      }
+    } catch (e) {
+      setQueueMsg(errorText(e))
+    }
+  }
+  async function importCsv(file: File | null) {
+    if (!file) return
+    setRatingMsg('正在导入外部评级…')
+    try {
+      const csv = await file.text()
+      const res = await api<{ imported: number; total: number; matched_targets: string[] }>('ratings/import', {
+        csv,
+        source: 'Morningstar',
+      })
+      setRatingMsg(
+        `已导入 ${res.imported} 条（累计 ${res.total} 条，命中工作台标的 ${res.matched_targets.length} 只）。下次扫描或刷新页面即显示。`,
+      )
+    } catch (e) {
+      setRatingMsg(errorText(e))
+    }
+  }
+  async function sendToAdmin(sym: string) {
+    setQueueMsg('')
+    try {
+      const r = await api<{ created?: boolean }>('admin/targets', { symbol: sym })
+      setQueueMsg(
+        r.created === false
+          ? `${sym} 已在析衡分析列表中`
+          : `${sym} 已加入「分析与发布」等待列表（需手动启动付费分析）`,
+      )
+    } catch (e) {
+      setQueueMsg(errorText(e))
+    }
   }
   useEffect(() => {
     load().catch((e) => setError(errorText(e)))
@@ -120,6 +189,7 @@ export function Scanner({ existing, open, add, busy }: Actions) {
                   workers: Number(p.get('workers')),
                   limit: Number(p.get('limit')),
                   refresh: p.has('refresh'),
+                  strict: p.has('strict'),
                 }),
               )
             } catch (e) {
@@ -132,22 +202,26 @@ export function Scanner({ existing, open, add, busy }: Actions) {
           <label>
             指数范围
             <select name="market">
-              <option value="ALL">美股与 A 股</option>
-              <option value="US">标普 500 与纳指 100</option>
-              <option value="CN">沪深 300 与中证 A500</option>
+              <option value="ALL">美股与 A 股（含中盘）</option>
+              <option value="US">标普 500 / 纳指 100 / 标普 400</option>
+              <option value="CN">沪深 300 / 中证 A500 / 中证 500</option>
             </select>
           </label>
           <label>
             每市场上限 · 0 为全部
-            <input type="number" name="limit" required min="0" max="2000" defaultValue="20" />
+            <input type="number" name="limit" required min="0" max="2000" defaultValue="0" />
           </label>
           <label>
             并发数
             <input name="workers" type="number" min="1" max="8" required defaultValue="6" />
           </label>
           <label className="inline">
+            <input type="checkbox" name="strict" defaultChecked />
+            严格法证硬否决
+          </label>
+          <label className="inline">
             <input type="checkbox" name="refresh" />
-            更新指数成分
+            更新指数与财报缓存
           </label>
           <button className="primary" disabled={waiting || job?.running || !job}>
             {job?.running ? '扫描中 ' + job.done + ' / ' + (job.total || '…') : '启动财务扫描'}
@@ -158,14 +232,36 @@ export function Scanner({ existing, open, add, busy }: Actions) {
             {error || job?.error}
           </p>
         )}
-        <small>数据源为 SEC 与东方财富。扫描完成后替换上次结果，不自动加入研究。</small>
+        <small>
+          数据源为 SEC（含 20-F IFRS）与东方财富（A 股两阶段剪枝 + 24h 缓存）。扫描结果不自动加入研究。
+        </small>
+        <details className="detail">
+          <summary>导入外部评级 CSV（如 Morningstar 5star / wide 护城河导出）</summary>
+          <div className="inline">
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              aria-label="导入 Morningstar CSV"
+              onChange={(e) => importCsv(e.target.files?.[0] || null)}
+            />
+          </div>
+          {ratingMsg && <p className="callout watch">{ratingMsg}</p>}
+        </details>
+        {queueMsg && <p className="callout positive">{queueMsg}</p>}
         {stats && (
-          <p>
-            上次扫描 {scan?.generated_at}　指数池{' '}
-            {Object.values(stats.universe_counts).reduce((a, b) => a + b, 0)}　计划 {stats.scanned_target_count}{' '}
-            · 取得财报 {stats.fetched_financials_count}　通过 {stats.passed_count}　未通过{' '}
-            {stats.rejected_count}
-          </p>
+          <div className="between wrap">
+            <p>
+              上次扫描 {scan?.generated_at}（{scan?.strict === false ? '宽松预警' : '严格硬否决'}）　指数池{' '}
+              {Object.values(stats.universe_counts).reduce((a, b) => a + b, 0)}　计划 {stats.scanned_target_count}
+              {stats.skipped_by_cap_count ? ` · 市值跳过 ${stats.skipped_by_cap_count}` : ''} · 取得财报{' '}
+              {stats.fetched_financials_count}　通过 {stats.passed_count}　未通过 {stats.rejected_count}
+            </p>
+            {stats.passed_count > 0 && (
+              <button className="primary" disabled={busy} onClick={batchImport}>
+                一键导入前 5 只低估候选
+              </button>
+            )}
+          </div>
         )}
       </div>
       {scan && (
@@ -174,6 +270,8 @@ export function Scanner({ existing, open, add, busy }: Actions) {
           id="scanner-table"
           rows={[...scan.passed, ...scan.rejected]}
           filters={{
+            初估值得精算: (r) => r.passed && r.draft_verdict === '初估值得精算',
+            '安全边际 > 0%': (r) => r.passed && (r.mos_pct ?? -100) > 0,
             已通过: (r) => r.passed,
             未通过: (r) => !r.passed,
             存在预警: (r) => r.warnings.length > 0,
@@ -181,14 +279,41 @@ export function Scanner({ existing, open, add, busy }: Actions) {
           defaultFilter="已通过"
           columns={[
             ['标的', (r) => <Stock item={r} />, (r) => r.symbol],
+            [
+              '初估结论',
+              (r) =>
+                r.draft_verdict ? (
+                  <span className={'badge ' + (r.draft_verdict === '初估值得精算' ? 'positive' : 'watch')}>
+                    {r.draft_verdict}
+                  </span>
+                ) : (
+                  '—'
+                ),
+              (r) => r.draft_verdict,
+            ],
+            ['安全边际', (r) => <span className={(r.mos_pct ?? -1) > 0 ? 'green' : ''}>{pct(r.mos_pct)}</span>, (r) => r.mos_pct],
+            ['永续 IRR', (r) => <b className={(r.strict_perp_irr_pct ?? 0) > 10 ? 'green' : ''}>{pct(r.strict_perp_irr_pct)}</b>, (r) => r.strict_perp_irr_pct],
+            ['隐含 10Y 增速', (r) => pct(r.implied_10y_rev_cagr_pct), (r) => r.implied_10y_rev_cagr_pct],
             ['优先分', (r) => <b>{r.triage_score}</b>, (r) => r.triage_score],
-            ['扫描价', (r) => num(r.price), (r) => r.price],
-            ['市值 (B)', (r) => num(r.mkt_cap_b, 1), (r) => r.mkt_cap_b],
+            ['扫描价 / 基准', (r) => num(r.price) + ' / ' + num(r.base_val), (r) => r.price],
             ['PE', (r) => num(r.pe), (r) => r.pe],
             ['ROIC', (r) => pct(r.roic_pct), (r) => r.roic_pct],
-            ['ROE', (r) => pct(r.roe_pct), (r) => r.roe_pct],
             ['FCF 收益率', (r) => pct(r.fcf_ex_sbc_yield_pct), (r) => r.fcf_ex_sbc_yield_pct],
-            ['净债/EBITDA', (r) => num(r.nd_ebitda), (r) => r.nd_ebitda],
+            [
+              '外部 / A-H',
+              (r) => (
+                <div className="inline">
+                  {r.external_rating && (
+                    <span className="badge positive">
+                      {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
+                      {r.external_rating.moat ? ' ' + r.external_rating.moat : ''}
+                    </span>
+                  )}
+                  {r.ah_pair_code && <span className="badge">{r.ah_pair_code}</span>}
+                  {!r.external_rating && !r.ah_pair_code && '—'}
+                </div>
+              ),
+            ],
             [
               '财务核查',
               (r) => (
@@ -205,18 +330,26 @@ export function Scanner({ existing, open, add, busy }: Actions) {
             ],
             [
               '',
-              (r) =>
-                existing.has(symbolKey(r.symbol)) ? (
-                  <button className="link" onClick={() => open(r.symbol)}>
-                    打开研究
-                  </button>
-                ) : r.passed ? (
-                  <button disabled={busy} onClick={() => add(r.symbol, 'scan')}>
-                    加入候选
-                  </button>
-                ) : (
-                  '—'
-                ),
+              (r) => (
+                <div className="inline end">
+                  {existing.has(symbolKey(r.symbol)) ? (
+                    <button className="link" onClick={() => open(r.symbol)}>
+                      打开研究
+                    </button>
+                  ) : r.passed ? (
+                    <button disabled={busy} onClick={() => add(r.symbol, 'scan')}>
+                      加入候选
+                    </button>
+                  ) : (
+                    '—'
+                  )}
+                  {r.passed && (
+                    <button className="link" disabled={busy} onClick={() => sendToAdmin(r.symbol)}>
+                      送深度分析
+                    </button>
+                  )}
+                </div>
+              ),
             ],
           ]}
         />

@@ -570,7 +570,7 @@ export const analyzeRiskModule = async (rawSymbol: string) => {
   }
 }
 
-export const analyzeSymbol = async (rawSymbol: string) => {
+export const analyzeSymbol = async (rawSymbol: string, forensicBrief?: string) => {
   const symbol = requireValidSymbol(rawSymbol)
   const client = createOpenAIClient()
   const startedAt = Date.now()
@@ -578,6 +578,9 @@ export const analyzeSymbol = async (rawSymbol: string) => {
 
   const analysisDate = today()
   const subject = `截至 ${analysisDate}，证券代码 ${symbol}`
+  const forensicNote = forensicBrief
+    ? `\n前置公开财报法证线索（只读参考，请以最新一手财报交叉核验并重点排查其中红旗）：\n${forensicBrief}`
+    : ''
 
   // Stage 1: 3 parallel fundamental research calls (staggered slightly to avoid gateway burst)
   const [foundation, moatGovernance, financeRisk] = await settleAll([
@@ -599,7 +602,7 @@ export const analyzeSymbol = async (rawSymbol: string) => {
       client,
       researchSliceSchema,
       'stock_finance_risk',
-      `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。`,
+      `${subject}。只完成 financials 与 risk 两个研究模块，财务数据必须注明期间，风险必须包含指标、阈值、时限和动作；客观评估反方证据的杀伤程度，不得因 risk 模块天然承担反方角色就直接评级 negative；最多保留 5 个关键 URL。${forensicNote}`,
       1600,
     ),
   ] as const)
@@ -652,7 +655,7 @@ export const analyzeSymbol = async (rawSymbol: string) => {
       client,
       dcfModelInputSchema,
       'stock_strict_dcf',
-      `${subject}。\n${verifiedContext}\n请作为机构买方估值分析师，提供严格 10 年自下而上 Unlevered FCFF DCF 的可审计输入参数（所有折现、终值、桥接、可转债转股、Reverse DCF 与敏感性矩阵均由程序计算）：
+      `${subject}。\n${verifiedContext}${forensicNote}\n请作为机构买方估值分析师，提供严格 10 年自下而上 Unlevered FCFF DCF 的可审计输入参数（所有折现、终值、桥接、可转债转股、Reverse DCF 与敏感性矩阵均由程序计算）：
 0. 效率硬约束：最多执行 3—4 次精准 web_search 获取最新财报核心财务与资产负债表数据后即停止搜索并直接输出 JSON；未披露细项按稳健基准估算并在 caveats 注明；所有 note 字段限 1 句（≤35 字），禁止长篇叙述。
 1. 行业适用性：银行/保险/REITs/临床前未盈利医药/ETF 设 applicable=false 并说明原因，bridge=null、scenarios=[]；否则 applicable=true。
 2. 会计口径一致：EBIT 严格扣除 SBC 且剔除非经常/利息/投资收益；明确 leaseAccountingMode（cash_rent_in_ebit 时 operatingLeaseDebt=0；capitalized_ifrs16 时填经营租赁负债）。

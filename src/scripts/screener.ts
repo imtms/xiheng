@@ -1,13 +1,22 @@
 import 'dotenv/config'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
-import { prepare, insert, load, refresh } from '../screener/service.js'
+import {
+  prepare,
+  insert,
+  latestScan,
+  load,
+  monitorWithContext,
+  refresh,
+  syncAllReports,
+} from '../screener/service.js'
 import { scan, universe } from '../screener/market.js'
-import { ticker } from '../screener/model.js'
-import { monitor } from '../screener/portfolio.js'
+import { policy, ticker } from '../screener/model.js'
 import { gateNames, evaluate } from '../screener/valuation.js'
 import { send, notify, message } from '../screener/bark.js'
 import { save, write } from '../screener/storage.js'
+import { listTasks } from '../services/tasks.js'
+import { isReviewDue } from '../lib/review.js'
 
 const flag = { type: 'boolean' } as const,
   str = { type: 'string' } as const
@@ -27,6 +36,8 @@ const {
     'force-notify': flag,
     'dry-run': flag,
     offline: flag,
+    loose: flag,
+    'with-scan': flag,
   },
 })
 const market = z.enum(['CN', 'US', 'HK', 'ALL']).parse(o.market?.toUpperCase() || 'ALL')
@@ -41,7 +52,7 @@ function output(name: string, data: unknown, md: string) {
 switch (command) {
   case 'monitor': {
     if (!o.offline) await refresh()
-    const m = monitor(load(), market === 'ALL' ? undefined : [market])
+    const m = await monitorWithContext(market === 'ALL' ? undefined : [market])
     const rows = [...m.ranked, ...m.draft_ranked]
     output(
       'monitor' + (market === 'ALL' ? '' : '_' + market),
@@ -49,11 +60,11 @@ switch (command) {
       [
         `# 研究快照 · ${m.generated_at}`,
         m.warning,
-        '|代码|公司|价格|基准|安全边际|永续 IRR|十年 IRR|结论|',
-        '|---|---|---:|---:|---:|---:|---:|---|',
+        '|代码|公司|价格|基准|安全边际|永续 IRR|隐含10Y增速|十年 IRR|结论|',
+        '|---|---|---:|---:|---:|---:|---:|---:|---|',
         ...rows.map(
           (r) =>
-            `|${r.symbol}|${r.name}|${r.currency} ${r.price}${r.historical ? ' (历史)' : ''}|${r.base_val}|${r.mos_pct}%|${r.irr_bound}${r.strict_perp_irr_pct}%|${r.fixed_mult_irr_pct}%|${r.draft_verdict || gateNames[r.gate_status]}|`,
+            `|${r.symbol}|${r.name}|${r.currency} ${r.price}${r.historical ? ' (历史)' : ''}|${r.base_val}|${r.mos_pct}%|${r.irr_bound}${r.strict_perp_irr_pct}%|${r.implied_10y_rev_cagr_pct != null ? r.implied_rev_bound + r.implied_10y_rev_cagr_pct + '%' : '—'}|${r.fixed_mult_irr_pct}%|${r.draft_verdict || gateNames[r.gate_status]}|`,
         ),
         ...m.factor_audit.warnings,
         ...m.sentinels.filter((s) => s.breached).map((s) => s.symbol + ' ' + s.metric + ' · ' + s.action),
@@ -65,7 +76,11 @@ switch (command) {
     )
     if (dry || o.notify || o['force-notify']) {
       if (o.offline && !dry) throw Error('离线模式仅支持预览通知')
-      await notify(m, dry, !!o['force-notify'])
+      const tasks = await listTasks().catch(() => [])
+      const dueReviews = tasks
+        .filter((t) => t.hasAnalysis && t.nextReviewAt && isReviewDue(t.nextReviewAt))
+        .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
+      await notify(m, dry, !!o['force-notify'], { scan: latestScan(), dueReviews })
     }
     break
   }
@@ -82,6 +97,8 @@ switch (command) {
         .max(8)
         .parse(o.workers || 6),
       o.refresh,
+      undefined,
+      o.loose ? false : (policy.stage1_forensic_rules.strict_forensic_veto ?? true),
     )
     const lines = s.passed.map(
       (r) => `- ${r.symbol} ${r.name} · 评分 ${r.triage_score} · PE ${r.pe} · ${r.warnings.join('、')}`,
@@ -103,9 +120,64 @@ switch (command) {
     if (o.add) insert(state, target, quote)
     break
   }
+  case 'daily':
+  case 'autopilot': {
+    // Unattended daily pipeline: live quotes + macro + A/H backfill -> sync AI reports -> optional scan -> Bark digest.
+    // Never invokes paid LLM calls, trades, or git push/deploy.
+    if (!o.offline) await refresh()
+    const synced = await syncAllReports()
+    let scanData = latestScan()
+    if (o['with-scan'] && !o.offline) {
+      const count = z.coerce.number().int()
+      scanData = await scan(
+        [...markets],
+        count.min(0).max(2000).parse(o.limit || 0),
+        count.min(1).max(8).parse(o.workers || 6),
+        o.refresh,
+        undefined,
+        o.loose ? false : (policy.stage1_forensic_rules.strict_forensic_veto ?? true),
+        load().macro,
+      )
+      save('runs/latest_scan.json', scanData)
+    }
+    const m = await monitorWithContext(market === 'ALL' ? undefined : [market])
+    const tasks = await listTasks().catch(() => [])
+    const dueReviews = tasks
+      .filter((t) => t.hasAnalysis && t.nextReviewAt && isReviewDue(t.nextReviewAt))
+      .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
+    const buyZone = m.ranked.filter((r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER')
+    const topScan = (scanData?.passed || [])
+      .filter((r) => r.draft_verdict === '初估值得精算')
+      .slice(0, 8)
+    output(
+      'daily',
+      { generated_at: m.generated_at, synced: { imported: synced.imported, updated: synced.updated }, buyZone, dueReviews, topScan },
+      [
+        `# 析衡每日自动巡检 · ${m.generated_at}`,
+        `报告同步：新带入 ${synced.imported.length} 只 / 更新 ${synced.updated.length} 只`,
+        `终审触发买点（Gate 1/2）：${buyZone.length} 只`,
+        ...buyZone.map(
+          (r) =>
+            `- ${r.symbol} ${r.name} · ${gateNames[r.gate_status]} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}%`,
+        ),
+        `扫描低估发现（初估值得精算）：${topScan.length} 只`,
+        ...topScan.map(
+          (r) =>
+            `- ${r.symbol} ${r.name} · MoS ${r.mos_pct ?? '—'}% · 永续 IRR ${r.strict_perp_irr_pct ?? '—'}% · 优先分 ${r.triage_score}`,
+        ),
+        ...m.factor_audit.warnings.map((w) => `- 护栏预警：${w}`),
+        ...dueReviews.map((r) => `- 报告到期复核：${r.symbol} ${r.name || ''}（${r.nextReviewAt}）`),
+      ].join('\n'),
+    )
+    if (dry || o.notify || o['force-notify']) {
+      if (o.offline && !dry) throw Error('离线模式仅支持预览通知')
+      await notify(m, dry, !!o['force-notify'], { scan: scanData, dueReviews })
+    }
+    break
+  }
   case 'notify-test':
     console.log(await send(message('析衡 · 测试', '研究工作台通知测试'), dry))
     break
   default:
-    throw Error('命令可选 monitor / universe / scan / analyze <代码> / notify-test')
+    throw Error('命令可选 monitor / daily / universe / scan / analyze <代码> / notify-test')
 }

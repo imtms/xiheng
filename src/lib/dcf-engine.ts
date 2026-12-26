@@ -268,6 +268,7 @@ export interface StrictDcfResult {
     marketPrice: number | null
     impliedIrrPct: number | null
     impliedTerminalGrowthPct: number | null
+    implied10yRevCagrPct: number | null
     summary: string
   } | null
   sensitivity: {
@@ -834,13 +835,40 @@ export const computeStrictDcf = (
           )
         : null
 
+      const revGMin = -0.2
+      const revGMax = 0.45
+      const evalRevCagr = (gRev: number) =>
+        evaluateScenarioAtRates(
+          {
+            ...bp.input,
+            revenues10Y: Array.from(
+              { length: 10 },
+              (_, idx) => Math.max(1e-6, bridge.baseYearRevenue) * Math.pow(1 + gRev, idx + 1),
+            ),
+          },
+          bridge,
+          bp.wacc,
+          bp.ke,
+          bp.g,
+          bp.ronic,
+          rollForwardYears,
+          unitScale,
+          fxRateToTrading,
+        ).intrinsicValuePerShare
+      const impliedRevCagr =
+        bridge.baseYearRevenue > 0 && evalRevCagr(revGMax) > evalRevCagr(revGMin)
+          ? solveBisection(evalRevCagr, marketPrice, revGMin, revGMax, true)
+          : null
+
       const irrText = impliedIrr !== null ? `${round(impliedIrr * 100, 2)}%` : '超出常规求解区间'
       const gText = impliedG !== null ? `${round(impliedG * 100, 2)}%` : '基准 WACC 下无法仅靠永续增速解释'
+      const revText = impliedRevCagr !== null ? `${round(impliedRevCagr * 100, 1)}%` : '超出常规求解区间'
       reverseDcf = {
         marketPrice: round(marketPrice, 2),
         impliedIrrPct: impliedIrr !== null ? round(impliedIrr * 100, 2) : null,
         impliedTerminalGrowthPct: impliedG !== null ? round(impliedG * 100, 2) : null,
-        summary: `按基准现金流路径反推，当前市价隐含年化折现回报率（IRR）约 ${irrText}；在基准 WACC（${round(bp.wacc * 100, 2)}%）下隐含永续增速为 ${gText}。`,
+        implied10yRevCagrPct: impliedRevCagr !== null ? round(impliedRevCagr * 100, 1) : null,
+        summary: `按基准现金流路径反推，当前市价隐含年化折现回报率（IRR）约 ${irrText}；在基准 WACC（${round(bp.wacc * 100, 2)}%）下隐含十年营收复合增速约 ${revText}，隐含永续增速为 ${gText}。`,
       }
     }
 

@@ -9,12 +9,13 @@ import {
   fallbackMacro,
   round,
   now,
+  type ExternalRating,
   type Target,
 } from './model.js'
 import { gateNames, evaluate, type Evaluation } from './valuation.js'
 
 export const presets = [...cn, ...us].map((t) =>
-  targetSchema.parse({ ...t, source: 'preset', review_status: 'verified' }),
+  targetSchema.parse({ ...t, source: 'preset', review_status: 'verified', evidence_tier: 'audited_preset' }),
 )
 export const stateSchema = z.object({
   version: z.literal(1),
@@ -61,6 +62,7 @@ function compareAH(t: Target, a: number, h: number, fx: number) {
   return {
     symbol: t.symbol,
     name: t.name,
+    review_status: t.review_status,
     ah_pair_code: t.ah_pair_code,
     a_price_cny: round(a),
     h_price_hkd: round(h),
@@ -76,8 +78,12 @@ function compareAH(t: Target, a: number, h: number, fx: number) {
   }
 }
 export function audit(items: Evaluation[]) {
-  const cap = policy.portfolio_guardrails.max_single_real_factor_pct
+  const g = policy.portfolio_guardrails
+  const cap = g.max_single_real_factor_pct
+  const singleCap = g.max_single_stock_cost_pct ?? 20
+  const top3Cap = g.max_top3_pct ?? 55
   const groups = new Map<string, { symbols: string[]; weight: number }>()
+  const stockWeights: { symbol: string; weight: number }[] = []
   let total = 0,
     count = 0
   for (const row of items) {
@@ -87,6 +93,7 @@ export function audit(items: Evaluation[]) {
     const group = groups.get(row.real_factor) || { symbols: [], weight: 0 }
     group.symbols.push(row.symbol)
     group.weight += w
+    stockWeights.push({ symbol: row.symbol, weight: w })
     total += w
     count++
     groups.set(row.real_factor, group)
@@ -97,31 +104,62 @@ export function audit(items: Evaluation[]) {
       return { real_factor, symbols, indicative_share_pct: pct, breached: pct > cap }
     })
     .sort((a, b) => b.indicative_share_pct - a.indicative_share_pct)
+
+  stockWeights.sort((a, b) => b.weight - a.weight)
+  const max_single_share_pct = total > 0 ? round((stockWeights[0].weight / total) * 100, 1) : 0
+  const top3_share_pct =
+    total > 0
+      ? round(
+          (stockWeights.slice(0, 3).reduce((s, x) => s + x.weight, 0) / total) * 100,
+          1,
+        )
+      : 0
+
+  const warnings = factors
+    .filter((f) => f.breached)
+    .map((f) => `${f.real_factor} 占比 ${f.indicative_share_pct}%，超过 ${cap}% 上限`)
+  if (count >= 3 && max_single_share_pct > singleCap)
+    warnings.push(`单股示意权重最高 ${max_single_share_pct}%（${stockWeights[0].symbol}），超过 ${singleCap}% 上限`)
+  if (count >= 4 && top3_share_pct > top3Cap)
+    warnings.push(`前三大示意权重合计 ${top3_share_pct}%，超过 ${top3Cap}% 上限`)
+
   return {
     actionable_count: count,
     max_single_real_factor_pct: cap,
+    max_single_stock_cost_pct: singleCap,
+    max_top3_pct: top3Cap,
+    max_single_share_pct,
+    top3_share_pct,
     factors,
-    warnings: factors
-      .filter((f) => f.breached)
-      .map((f) => `${f.real_factor} 占比 ${f.indicative_share_pct}%，超过 ${cap}% 上限`),
+    warnings,
   }
 }
 const order = Object.keys(gateNames)
-export function monitor(state: State, markets?: string[]) {
+export type MonitorOptions = {
+  ratings?: Record<string, ExternalRating>
+  manifestDates?: Record<string, string>
+}
+export function monitor(state: State, markets?: string[], opts?: MonitorOptions) {
   const asOf = state.generated_at.slice(0, 10) || now().slice(0, 10)
   const members = [...targets(state).values()].filter((t) => !markets || markets.includes(t.market))
   const missing = members.filter((t) => !state.quotes[t.quote_code]).map((t) => t.symbol)
   const items = members.flatMap((t) => {
     const q = state.quotes[t.quote_code]
-    return q
-      ? [
-          {
-            ...evaluate(t, q.price, state.macro, q.historical ? t.report_date : asOf),
-            change_pct: q.change_pct,
-            historical: !!q.historical,
-          },
-        ]
-      : []
+    if (!q) return []
+    const rating = t.external_rating || opts?.ratings?.[t.symbol]
+    const targetWithRating = rating && !t.external_rating ? { ...t, external_rating: rating } : t
+    const latestReportDate = opts?.manifestDates?.[t.symbol]?.slice(0, 10)
+    const ownDate = t.report_date || t.analyzed_at?.slice(0, 10) || ''
+    const report_updated = !!(latestReportDate && ownDate && latestReportDate > ownDate)
+    return [
+      {
+        ...evaluate(targetWithRating, q.price, state.macro, q.historical ? t.report_date : asOf),
+        change_pct: q.change_pct,
+        historical: !!q.historical,
+        report_updated,
+        latest_report_date: latestReportDate || undefined,
+      },
+    ]
   })
   const rank = (stage: 'draft' | 'verified') =>
     items
@@ -135,7 +173,7 @@ export function monitor(state: State, markets?: string[]) {
       .map((r, i) => ({ ...r, rank: i + 1 }))
   const ranked = rank('verified'),
     verified = members.filter((t) => t.review_status === 'verified')
-  const ah_arbitrage = verified.flatMap((t) => {
+  const ah_arbitrage = members.flatMap((t) => {
     const a = state.quotes[t.quote_code],
       h = t.ah_pair_code && state.quotes[t.ah_pair_code]
     return a && h ? [compareAH(t, a.price, h.price, state.macro.hkd_cny)] : []

@@ -3,7 +3,7 @@ import { owner } from './valuation.js'
 
 export const fields = {
   base_wacc_pct: ['WACC / Ke (%)', 6, 18, 2],
-  base_opm_pct: ['常态 EBIT 率 (%)', 2, 80, 2],
+  base_opm_pct: ['常态 EBIT 率 (%)', 0.5, 80, 2],
   y1_growth_pct: ['首年营收增速 (%)', -5, 25, 2],
   capex_pct: ['维护性 CapEx (%)', 0.5, 30, 2],
   non_op_net: ['非经营净现金 (B)', -Infinity, Infinity, 3],
@@ -157,8 +157,9 @@ export function calibrate(original: Target, changes: Changes, preserveAnchor = f
       o.g1_5 = round(growth / 100, 4)
       o.g6_10 = round(clamp(o.g1_5 * 0.65, 0.02, 0.12), 4)
       o.fixed_g10 = round(clamp((o.g1_5 + o.g6_10) * 0.5, 0.02, 0.12), 4)
-      if (preserveAnchor && previous > 0) scale(owner(o, o.ke_base) / previous)
-      else {
+      // Scale workspace anchors consistently with WACC/advanced edits so small growth tweaks never cause a sudden jump.
+      if (previous > 0) scale(owner(o, o.ke_base) / previous)
+      else if (!preserveAnchor) {
         delete o.workspace_base_anchor
         delete o.workspace_bear_anchor
         delete o.workspace_bull_anchor
@@ -194,7 +195,7 @@ export function calibrate(original: Target, changes: Changes, preserveAnchor = f
       }
       if (dm)
         s.ebit_margins = s.ebit_margins.map((m) =>
-          round(s.report ? clamp(m + dm, -1, 0.95) : clamp(m + dm, 0.02, 0.8), 4),
+          round(s.report ? clamp(m + dm, -1, 0.95) : clamp(m + dm, 0.005, 0.8), 4),
         )
       if (dc)
         s.capex_pcts = s.capex_pcts.map((c) =>

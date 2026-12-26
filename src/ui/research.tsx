@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Changes } from '../screener/calibration.js'
 import { applyPlan, planFor, selected } from '../screener/lab.js'
 import { modelNames as models, type Plan, type Target } from '../screener/model.js'
@@ -6,6 +6,7 @@ import { ModelControls, Comparison, Matrix, planEdits } from './model-lab.js'
 import { gateNames, evaluate, type Evaluation } from '../screener/valuation.js'
 import type { Detail } from '../screener/service.js'
 import type { Monitor } from '../screener/portfolio.js'
+import type { TechnicalSnapshot } from '../screener/market.js'
 import { api, errorText, num, pct, Modal, Preview, date, type Saved } from './common.js'
 
 export const businesses = { cash_cow: '现金牛', cyclical_leader: '周期龙头', compounder: '复利型' }
@@ -65,6 +66,15 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
           <span>恒定倍数 10Y IRR</span>
           <b>{pct(v.fixed_mult_irr_pct)}</b>
         </div>
+        {v.implied_10y_rev_cagr_pct != null && (
+          <div className="between">
+            <span>隐含 10Y 营收增速</span>
+            <b>
+              {v.implied_rev_bound}
+              {pct(v.implied_10y_rev_cagr_pct)}
+            </b>
+          </div>
+        )}
         <div className="between">
           <span>折现率 / 超额回报</span>
           <b>
@@ -102,7 +112,77 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
   const editor = useRef<HTMLElement>(null)
   const [plan, setPlan] = useState(() => planFor(t))
   const [panel, setPanel] = useState(0)
+  const [tech, setTech] = useState<TechnicalSnapshot | null>(null)
+  const [techLoading, setTechLoading] = useState(false)
+  const [actionMsg, setActionMsg] = useState('')
   const result = useRef<HTMLElement>(null)
+  // Auto-load cached/live technical & flow check in the background when opening a target (zero clicks needed).
+  useEffect(() => {
+    let activeFlag = true
+    setTech(null)
+    api<TechnicalSnapshot>('technical/' + encodeURIComponent(t.symbol))
+      .then((snap) => {
+        if (activeFlag) setTech(snap)
+      })
+      .catch(() => {
+        /* Silent when offline or unavailable */
+      })
+    return () => {
+      activeFlag = false
+    }
+  }, [t.symbol])
+  async function loadTechnical(forceRefresh = false) {
+    setTechLoading(true)
+    setActionMsg('')
+    try {
+      setTech(
+        await api<TechnicalSnapshot>(
+          'technical/' + encodeURIComponent(t.symbol) + (forceRefresh ? '?refresh=1' : ''),
+        ),
+      )
+    } catch (e) {
+      setActionMsg(errorText(e))
+    } finally {
+      setTechLoading(false)
+    }
+  }
+  async function syncLatestReport() {
+    if (busy) return
+    setBusy(true)
+    setActionMsg('正在同步最新析衡报告估值与哨兵…')
+    try {
+      const next = await api<Monitor>('target/' + encodeURIComponent(t.symbol) + '/sync-report', {})
+      saved(next, t.symbol + ' 已同步最新析衡报告（保留备忘与外部评级）')
+    } catch (e) {
+      setActionMsg(errorText(e))
+      setBusy(false)
+    }
+  }
+  async function queueDeepAnalysis() {
+    setActionMsg('')
+    try {
+      const r = await api<{ created?: boolean }>('admin/targets', { symbol: t.symbol })
+      setActionMsg(
+        r.created === false
+          ? `${t.symbol} 已在析衡分析列表中`
+          : `${t.symbol} 已加入「分析与发布」等待列表（需手动启动付费分析）`,
+      )
+    } catch (e) {
+      setActionMsg(errorText(e))
+    }
+  }
+  async function syncFinancials() {
+    if (busy) return
+    setBusy(true)
+    setActionMsg('正在刷新公开财报与自动哨兵…')
+    try {
+      const next = await api<Monitor>('target/' + encodeURIComponent(t.symbol) + '/refresh-financials', {})
+      saved(next, t.symbol + ' 已刷新最新公开财报与自动哨兵（人工估值假设保持不变）')
+    } catch (e) {
+      setActionMsg(errorText(e))
+      setBusy(false)
+    }
+  }
   const edits = planEdits(t, plan)
   const updatePlan = (next: Plan) => {
     setPlan(next)
@@ -206,6 +286,14 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
       <div className="workbench">
         <section id="editor" ref={editor}>
           {d.reportError && <p className="callout watch">{d.reportError}</p>}
+          {d.report_updated && (
+            <div className="callout watch between wrap">
+              <span>关联的析衡深度报告已于 {date(report?.listing.analyzedAt)} 更新，建议同步最新估值与 KPI。</span>
+              <button className="primary" disabled={busy} onClick={syncLatestReport}>
+                一键同步最新报告
+              </button>
+            </div>
+          )}
           {quote.historical && (
             <p className="callout watch">历史价格 · {t.report_date}。请保存草稿并刷新行情后再转入终审。</p>
           )}
@@ -215,11 +303,55 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
                 <h2>
                   {models[t.model_type]} · {businesses[t.business_type]}
                 </h2>
-                {report && <Preview symbol={report.listing.symbol} />}
+                <div className="inline">
+                  {report ? (
+                    <Preview symbol={report.listing.symbol} />
+                  ) : (
+                    <button className="link" disabled={busy} onClick={queueDeepAnalysis}>
+                      加入深度分析
+                    </button>
+                  )}
+                  <button className="link" disabled={busy} onClick={syncFinancials}>
+                    刷新财报与哨兵
+                  </button>
+                </div>
               </div>
               <p>
                 {t.real_factor} · AI 防御 {t.ai_wall} · {t.currency} {num(quote.price)}
               </p>
+              {t.external_rating && (
+                <p className="callout positive">
+                  外部评级（{t.external_rating.source}）：
+                  {t.external_rating.star_rating ? `${t.external_rating.star_rating} 星` : ''}
+                  {t.external_rating.moat ? ` · 护城河 ${t.external_rating.moat}` : ''}
+                  {t.external_rating.fair_value ? ` · 公允参考 ${t.external_rating.fair_value}` : ''}
+                </p>
+              )}
+              {actionMsg && <p className="callout watch">{actionMsg}</p>}
+              <div className="between">
+                <h3>右侧与资金面核查</h3>
+                <button className="link" disabled={techLoading} onClick={() => loadTechnical(true)}>
+                  {techLoading ? '刷新中…' : tech ? '强制刷新' : '拉取趋势与量价'}
+                </button>
+              </div>
+              {tech && (
+                <div className="callout watch">
+                  <b>
+                    {tech.trend_regime} · {tech.flow_signal}
+                  </b>
+                  <p>
+                    MA50 {num(tech.ma50)}（{pct(tech.price_vs_ma50_pct)}）· MA200 {num(tech.ma200)}（
+                    {pct(tech.price_vs_ma200_pct)}）· RSI14 {num(tech.rsi14, 1)} · 52W 回撤{' '}
+                    {pct(tech.drawdown_52w_pct)}
+                  </p>
+                  <p>
+                    20日涨跌量比 {num(tech.up_down_vol_ratio_20d)}
+                    {tech.put_call_vol_ratio != null ? ` · 期权 P/C 成交比 ${tech.put_call_vol_ratio}` : ''}
+                    {tech.put_call_oi_ratio != null ? ` · OI 比 ${tech.put_call_oi_ratio}` : ''}
+                  </p>
+                  <small>{tech.timing_note}</small>
+                </div>
+              )}
               {d.ah && (
                 <p className="callout positive">
                   H 股折价 {pct(d.ah.h_discount_pct)} · 港股通平衡点 {pct(d.ah.connect_breakeven_disc_pct)} ·{' '}
@@ -480,24 +612,21 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
             上一步
           </button>
         )}
-        {step < 2 ? (
-          <button className="primary" disabled={busy || (step === 1 && !!error)} onClick={() => go(step + 1)}>
+        {step < 2 && (
+          <button disabled={busy || (step === 1 && !!error)} onClick={() => go(step + 1)}>
             {step === 0 ? '模型与参数' : '试算与确认'}
           </button>
-        ) : (
-          <>
-            <button disabled={busy || !!error} onClick={() => persist('draft')}>
-              {verified ? '退回候选' : '保存草稿'}
-            </button>
-            <button
-              className="primary"
-              disabled={busy || !!error || quote.historical}
-              onClick={() => persist('verified')}
-            >
-              {verified ? '保存终审' : '转入终审'}
-            </button>
-          </>
         )}
+        <button disabled={busy || !!error} onClick={() => persist('draft')}>
+          {verified ? '退回候选' : '保存草稿'}
+        </button>
+        <button
+          className="primary"
+          disabled={busy || !!error || quote.historical}
+          onClick={() => persist('verified')}
+        >
+          {verified ? '保存终审' : '转入终审'}
+        </button>
       </footer>
     </Modal>
   )

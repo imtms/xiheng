@@ -40,15 +40,31 @@ function enterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s: FCFF, dat
     return (Math.max(0, equity) * (1 + (override ?? s.ke)) ** elapsedYears(b.bs_date, date)) / report.shares
   }
   pv += discount((nopat * (1 + s.g) * (1 - s.g / s.ronic)) / (r - s.g), r, 10)
-  return (
-    (pv * (1 + r) ** elapsedYears(b.bs_date, date) +
-      Math.max(0, b.cash - b.min_op_cash) -
-      b.debt +
-      b.non_op_net -
-      b.nci -
-      b.post_bs_outflow) /
-    b.diluted_shares
-  )
+  const equity =
+    pv * (1 + r) ** elapsedYears(b.bs_date, date) +
+    Math.max(0, b.cash - b.min_op_cash) -
+    b.debt +
+    b.non_op_net -
+    b.nci -
+    b.post_bs_outflow
+  return Math.max(0, equity) / b.diluted_shares
+}
+function implied10yRevCagr(
+  t: Extract<Target, { model_type: 'fcff_dcf' }>,
+  price: number,
+  date: string,
+): { pct: number | null; bound: '' | '≤' | '≥' } {
+  const s = t.scenarios.base
+  const evalAt = (gRev: number) =>
+    enterprise(t, { ...s, rev_growths: Array.from({ length: 10 }, () => gRev) }, date)
+  const lo = -0.25,
+    hi = 0.4
+  const vLo = evalAt(lo),
+    vHi = evalAt(hi)
+  if (!(vHi > vLo)) return { pct: null, bound: '' }
+  const solved = solveBisection(evalAt, price, lo, hi, true, 60, 0)
+  if (solved !== null) return { pct: round(solved * 100, 1), bound: '' }
+  return price <= vLo ? { pct: round(lo * 100, 1), bound: '≤' } : { pct: round(hi * 100, 1), bound: '≥' }
 }
 function financial(
   t: Extract<Target, { model_type: 'insurer_excess_return' }>,
@@ -154,11 +170,13 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     fixed = ((1 + p.growth) * (1 + p.yield) - 1) * 100,
     mos = base > 0 ? (1 - price / base) * 100 : -100
   const compound = t.business_type === 'compounder'
-  const minMos = compound ? g2.min_mos_pct_compounder : g2.min_mos_pct_non_compounder
-  const first = g1.allowed_business_types.includes(t.business_type)
-  const secondValue = compound
-    ? irr >= g2.min_strict_perp_irr_pct || mos >= minMos
-    : irr >= g2.min_strict_perp_irr_pct && mos >= minMos
+  const baseMinMos = compound ? g2.min_mos_pct_compounder : g2.min_mos_pct_non_compounder
+  const minMos = t.ai_wall === 'L2' ? Math.max(baseMinMos, g2.min_mos_pct_l2 ?? 25) : baseMinMos
+  const first = g1.allowed_business_types.includes(t.business_type) && g1.allowed_ai_wall_levels.includes(t.ai_wall)
+  const secondValue =
+    compound && t.ai_wall !== 'L2'
+      ? irr >= g2.min_strict_perp_irr_pct || mos >= minMos
+      : irr >= g2.min_strict_perp_irr_pct && mos >= minMos
   let gate: Gate = 'WATCHLIST'
   if (!g2.allowed_ai_wall_levels.includes(t.ai_wall)) gate = 'VETO'
   else if (
@@ -169,12 +187,26 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     gate = 'GATE_2_ADD_CORE'
   else if (
     first &&
-    g1.allowed_ai_wall_levels.includes(t.ai_wall) &&
     mos >= g1.min_mos_pct &&
     irr >= g1.min_strict_perp_irr_pct &&
     fixed >= g1.min_fixed_mult_10y_irr_pct
   )
     gate = 'GATE_1_STARTER'
+  const revImplied =
+    t.model_type === 'fcff_dcf' ? implied10yRevCagr(t, price, date) : { pct: null, bound: '' as const }
+  const anchorDate =
+    t.model_type === 'fcff_dcf'
+      ? t.bridge.bs_date
+      : t.model_type === 'insurer_excess_return'
+        ? t.bs_date
+        : t.report_date || String(t.forensic_summary?.report_end || '')
+  const staleness_days =
+    anchorDate && Number.isFinite(Date.parse(anchorDate)) && Number.isFinite(Date.parse(date))
+      ? Math.max(0, Math.round((Date.parse(date) - Date.parse(anchorDate)) / 86400000))
+      : null
+  const evidence_tier =
+    t.evidence_tier ||
+    (t.source === 'preset' ? 'audited_preset' : t.report_symbol ? 'xiheng_report' : 'auto_screen')
   const probs =
     t.model_type === 'oe_anchor'
       ? (t.oe_params.probabilities ?? [25, 55, 20])
@@ -203,6 +235,9 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     ai_wall: t.ai_wall,
     real_factor: t.real_factor,
     review_status: t.review_status,
+    evidence_tier,
+    staleness_days,
+    external_rating: t.external_rating,
     flag_count: risks.length,
     price: round(price),
     bear_val: round(p.bear),
@@ -213,6 +248,8 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     mos_pct: round(mos),
     strict_perp_irr_pct: round(irr),
     irr_bound: solved === null ? (rate === low ? '≤' : '≥') : '',
+    implied_10y_rev_cagr_pct: revImplied.pct,
+    implied_rev_bound: revImplied.bound,
     fixed_mult_irr_pct: round(fixed),
     hurdle_rate_pct: round(p.hurdle * 100),
     excess_irr_over_wacc_pct: round((rate - p.hurdle) * 100),
@@ -221,7 +258,10 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
       ? round(Math.min(base * (1 - g1.min_mos_pct / 100), p.value(g1.min_strict_perp_irr_pct / 100)))
       : null,
     gate2_price: round(
-      (compound ? Math.max : Math.min)(base * (1 - minMos / 100), p.value(g2.min_strict_perp_irr_pct / 100)),
+      (compound && t.ai_wall !== 'L2' ? Math.max : Math.min)(
+        base * (1 - minMos / 100),
+        p.value(g2.min_strict_perp_irr_pct / 100),
+      ),
     ),
     gate_status: gate,
     draft_verdict: t.review_status === 'draft' ? verdict : undefined,

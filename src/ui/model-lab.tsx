@@ -199,6 +199,45 @@ export function ModelControls({ d, p, set, active, children }: Props & { childre
               .join(' / ')}
           </small>
         )}
+        {m === 'fcff_dcf' && (
+          <div className="inline wrap">
+            {typeof t.forensic_summary?.med_5y_opm_pct === 'number' &&
+              get('base_opm_pct') != null &&
+              Math.abs(t.forensic_summary.med_5y_opm_pct - get('base_opm_pct')!) >= 1.5 && (
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => change('base_opm_pct', Number(t.forensic_summary!.med_5y_opm_pct))}
+                >
+                  一键套用 5Y 中位利润率 ({t.forensic_summary.med_5y_opm_pct}%)
+                </button>
+              )}
+            {d.report?.suggestions && (
+              <button
+                type="button"
+                className="link"
+                onClick={() => {
+                  const s = d.report!.suggestions!
+                  set({
+                    ...p,
+                    inputs: {
+                      ...p.inputs,
+                      fcff_dcf: {
+                        ...entered,
+                        base_wacc_pct: s.base_wacc_pct,
+                        base_opm_pct: s.base_opm_pct,
+                        ...(s.y1_growth_pct != null ? { y1_growth_pct: s.y1_growth_pct } : {}),
+                        capex_pct: s.capex_pct,
+                      },
+                    },
+                  })
+                }}
+              >
+                一键套用析衡首年假设
+              </button>
+            )}
+          </div>
+        )}
       </div>
       <div className="fields">{main.map(render)}</div>
       <details className="lab-expand" key={'advanced' + m}>

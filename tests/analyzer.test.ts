@@ -161,6 +161,7 @@ interface RequestBody {
   model: string
   reasoning: { effort: string }
   stream?: boolean
+  input?: string
 }
 
 const complete = (name: string) => ({
@@ -314,6 +315,13 @@ describe('structured analysis responses', () => {
   test('reports an empty completed response explicitly', async () => {
     setup((body) => body.text.format.name === 'stock_foundation' ? { ...complete('stock_foundation'), output: [] } : complete(body.text.format.name))
     await assert.rejects(analyzeSymbol('ENR.DE'), /基础研究未生成完整结构化结果/)
+  })
+
+  test('injects optional screener forensic brief into finance/risk and strict DCF prompts', async () => {
+    const calls = setup((body) => complete(body.text.format.name))
+    await analyzeSymbol('ENR.DE', '法证预警：SBC 占营收 9.5%，AI 防御 L2')
+    assert.ok(calls.get('stock_finance_risk')?.[0]?.input?.includes('SBC 占营收 9.5%'))
+    assert.ok(calls.get('stock_strict_dcf')?.[0]?.input?.includes('AI 防御 L2'))
   })
 
   test('applies the same budget and bounded retry to risk-only analysis', async () => {

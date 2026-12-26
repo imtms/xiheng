@@ -1,22 +1,31 @@
 import { Router, type ErrorRequestHandler } from 'express'
 import { z } from 'zod'
 import { policy, stage, planSchema } from '../screener/model.js'
-import { monitor } from '../screener/portfolio.js'
 import {
+  addBatchFromScan,
   Conflict,
   detail,
+  importExternalRatings,
   insert,
   latestScan,
   load,
+  loadExternalRatings,
+  monitorWithContext,
   prepare,
   preview,
   refresh,
+  refreshFinancials,
+  refreshStaleFinancials,
+  syncAllReports,
+  syncReport,
   update,
 } from '../screener/service.js'
-import { scan, universe } from '../screener/market.js'
+import { scan, technicalCheck, universe } from '../screener/market.js'
 import { save } from '../screener/storage.js'
 import { alerts, barkStatus, message, send } from '../screener/bark.js'
 import { readManifest } from '../services/repository.js'
+import { isReviewDue } from '../lib/review.js'
+import { listTasks } from '../services/tasks.js'
 
 const router = Router()
 const symbol = z.string().trim().min(1).max(24)
@@ -30,6 +39,7 @@ const options = z.strictObject({
   limit: z.number().int().min(0).max(2000).default(0),
   workers: z.number().int().min(1).max(8).default(6),
   refresh: z.boolean().default(false),
+  strict: z.boolean().default(policy.stage1_forensic_rules.strict_forensic_veto ?? true),
 })
 let job = { running: false, done: 0, total: 0, error: '' }
 router.use((req, res, next) => {
@@ -40,11 +50,36 @@ router.use((req, res, next) => {
   }
   next()
 })
-router.get('/monitor', (_req, res) => res.json(monitor(load())))
+router.get('/monitor', async (_req, res) => res.json(await monitorWithContext()))
 router.post('/refresh', async (_req, res) => res.json(await refresh()))
 router.get('/policy', (_req, res) => res.json(policy))
 router.get('/reports', async (_req, res) => res.json(await readManifest()))
 router.get('/target/:symbol', async (req, res) => res.json(await detail(req.params.symbol)))
+router.post('/target/:symbol/refresh-financials', async (req, res) =>
+  res.json(await refreshFinancials(req.params.symbol)),
+)
+router.post('/target/:symbol/sync-report', async (req, res) => res.json(await syncReport(req.params.symbol)))
+router.post('/reports/sync-all', async (_req, res) => res.json(await syncAllReports()))
+router.post('/refresh-stale-financials', async (req, res) => {
+  const p = z.strictObject({ max_days: z.number().int().min(30).max(730).default(120) }).parse(req.body || {})
+  res.json(await refreshStaleFinancials(p.max_days))
+})
+router.get('/technical/:symbol', async (req, res) =>
+  res.json(await technicalCheck(req.params.symbol, req.query.refresh === '1')),
+)
+router.get('/ratings', (_req, res) => {
+  const ratings = loadExternalRatings()
+  res.json({ count: Object.keys(ratings).length, ratings })
+})
+router.post('/ratings/import', (req, res) => {
+  const p = z
+    .strictObject({
+      csv: z.string().min(1).max(2_000_000),
+      source: z.string().trim().min(1).max(40).default('Morningstar'),
+    })
+    .parse(req.body)
+  res.json(importExternalRatings(p.csv, p.source))
+})
 router.post(['/calibrate/preview', '/revalue'], (req, res) => {
   const p = simulation.parse(req.body)
   res.json(preview(p.symbol, p.changes, p.price, p.plan))
@@ -54,6 +89,15 @@ router.post('/watchlist/add', async (req, res) => {
   const s = load(),
     { target, quote } = await prepare(p.symbol, p.source, s)
   res.status(201).json(insert(s, target, quote))
+})
+router.post('/watchlist/add-batch', (req, res) => {
+  const p = z
+    .strictObject({
+      symbols: z.array(symbol).max(20).optional(),
+      limit: z.number().int().min(1).max(20).default(5),
+    })
+    .parse(req.body || {})
+  res.status(201).json(addBatchFromScan(p))
 })
 router.post('/watchlist/update', (req, res) => {
   const p = z.strictObject({ symbol, revision, changes, plan, status: stage }).parse(req.body)
@@ -70,8 +114,14 @@ router.post('/scan/run', (req, res) => {
   const p = options.parse(req.body)
   if (job.running) throw new Conflict('已有扫描正在运行')
   job = { running: true, done: 0, total: 0, error: '' }
-  void scan(p.market === 'ALL' ? ['CN', 'US'] : [p.market], p.limit, p.workers, p.refresh, (done, total) =>
-    Object.assign(job, { done, total }),
+  void scan(
+    p.market === 'ALL' ? ['CN', 'US'] : [p.market],
+    p.limit,
+    p.workers,
+    p.refresh,
+    (done, total) => Object.assign(job, { done, total }),
+    p.strict,
+    load().macro,
   )
     .then((data) => save('runs/latest_scan.json', data))
     .catch((e) => {
@@ -82,9 +132,16 @@ router.post('/scan/run', (req, res) => {
     })
   res.status(202).json(job)
 })
-router.get('/bark/preview', (_req, res) =>
-  res.json({ ...barkStatus(), alerts: alerts(monitor(load()), true).alerts }),
-)
+router.get('/bark/preview', async (_req, res) => {
+  const [report, tasks] = await Promise.all([monitorWithContext(), listTasks().catch(() => [])])
+  const dueReviews = tasks
+    .filter((t) => t.hasAnalysis && t.nextReviewAt && isReviewDue(t.nextReviewAt))
+    .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
+  res.json({
+    ...barkStatus(),
+    alerts: alerts(report, true, undefined, { scan: latestScan(), dueReviews }).alerts,
+  })
+})
 router.post('/bark/test', async (req, res) => {
   const { dry_run } = z.strictObject({ dry_run: z.boolean().default(true) }).parse(req.body)
   res.json(await send(message('析衡 · 测试通知', '研究工作台通知通道测试'), dry_run))

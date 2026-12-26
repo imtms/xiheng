@@ -15,11 +15,20 @@ const factors: Record<string, string> = {
   'real estate': '商业地产租金与利率敏感周期',
 }
 const cyclical =
-  /energy|oil|refin|valero|phillips|marathon|eog|mining|gold|copper|lithium|aluminum|chemical|steel|coal|shipping|airline|memory|micron|materials|矿|金|铜|铝|锂|油|炼化|石化|煤炭|有色|钢铁|化工|航运|存储|猪|养殖/i
+  /energy|oil|refin|valero|phillips|marathon|eog|chord|mining|gold|copper|lithium|aluminum|chemical|steel|coal|shipping|airline|memory|micron|materials|homebuild|drilling|exploration|fertilizer|potash|矿|金|铜|铝|锂|油|炼化|石化|煤炭|煤业|有色|钢铁|化工|化学|能源|盐湖|稀土|多晶硅|光伏|面板|航运|海运|存储|猪|养殖/i
 const aiRisk =
-  /adobe|accenture|salesforce|intuit|workday|software|consulting|advertising|staffing|it services|adp|paychex|gartner/i
+  /adobe|accenture|salesforce|intuit|workday|software|consulting|advertising|staffing|it services|adp|paychex|gartner|h&r block|tax prep|tyler tech|bentley|synopsys|cadence|endava|clarivate|epam|cognizant|infosys|wipro|chegg|duolingo|legalzoom|outsourc|bpo|saas|软件|外包|咨询|广告|营销|人力资源|税务|信息服务|数据服务/i
 const physical =
   /hardware|semiconductor|industrial|medical|health|insurance|bank|beverage|food|liquor|茅台|五粮液|医药|制造|电力|银行|保险/i
+const financialRe =
+  /financial|bank|insurance|insurer|capital markets|broker|securities|asset management|consumer finance|credit services|chubb|american express|wells fargo|lpl financial|银行|保险|证券|信托|期货|东方财富/i
+
+export function isFinancialSector(name: string, sector: string) {
+  const text = `${sector} ${name}`
+  if (/software|data|technology|信息服务|软件/i.test(sector)) return false
+  return financialRe.test(text)
+}
+
 export function classify(name: string, sector: string) {
   const text = sector + ' ' + name
   const ai_wall: Target['ai_wall'] = aiRisk.test(text) ? 'L2' : physical.test(text) ? 'L0' : 'L1'
@@ -41,23 +50,30 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   } = s
   if (shares <= 0) throw Error('缺少有效股本')
   const profile = classify(name, sector),
-    us = market === 'US'
+    us = market === 'US',
+    hk = market === 'HK'
   const volatile =
     min != null && median != null && (min < 0 || (max != null && max - min >= 14 && min < median * 0.45))
   const quality = s.pos_ni_years >= 4 ? (s.roic_pct ?? s.roe_pct ?? 0) : 0
+  const negativeEquity = 'negative_equity' in s && !!s.negative_equity
   const business_type: Target['business_type'] =
     volatile || profile.cyclical
       ? 'cyclical_leader'
-      : quality >= 14
-        ? 'compounder'
-        : quality >= 10
+      : negativeEquity
+        ? quality >= 10
           ? 'cash_cow'
           : 'cyclical_leader'
+        : quality >= 14
+          ? 'compounder'
+          : quality >= 10
+            ? 'cash_cow'
+            : 'cyclical_leader'
   const cycle = business_type === 'cyclical_leader'
   const notes: string[] = []
-  if (volatile || (profile.cyclical && peak(s.ebit_margin_pct, median)))
+  if (volatile || (profile.cyclical && peak(s.ebit_margin_pct, median, s.ttm_vs_5y_rev_ratio)))
     notes.push(`周期波动识别，五年 EBIT 率区间 ${min}% ~ ${max}%，采用中周期归一化，禁用 Gate 1。`)
-  if (profile.ai_wall === 'L2') notes.push('AI 护城河初判 L2，复核席位收费及知识服务替代风险。')
+  if (profile.ai_wall === 'L2') notes.push('AI 护城河初判 L2，禁用 Gate 1，Gate 2 需至少 25% 安全边际并复核席位替代风险。')
+  if (negativeEquity) notes.push('账面净资产为负，自动分型不归入复利型，须核查回购与债务杠杆。')
   notes.push(...s.red_flags.map((w) => '法证预警 · ' + w))
   const signals: Sentinel[] = []
   function signal(
@@ -69,10 +85,28 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     op: 'lt' | 'gt' = 'lt',
     unit = '%',
     priority: 'P0' | 'P1' = 'P0',
+    auto_metric?: Sentinel['auto_metric'],
   ) {
-    signals.push({ id: symbol.toLowerCase() + '-' + id, name, current, threshold, op, unit, priority, action })
+    signals.push({
+      id: symbol.toLowerCase() + '-' + id,
+      name,
+      current,
+      threshold,
+      op,
+      unit,
+      priority,
+      action,
+      ...(auto_metric ? { auto_metric } : {}),
+    })
   }
-  const leverage = us ? s.broad_nd_ebitda : s.nd_ebitda
+  const leverage = us && 'broad_nd_ebitda' in s ? s.broad_nd_ebitda : s.nd_ebitda
+  const financialSource: Target['financial_source'] = us
+    ? 'accounting_standard' in s && s.accounting_standard === 'IFRS'
+      ? 'SEC-IFRS'
+      : 'SEC'
+    : hk
+      ? '东方财富港股'
+      : '东方财富'
   const shared = {
     symbol,
     name,
@@ -81,13 +115,14 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     quote_code: ticker(symbol).quote_code,
     source: 'custom' as const,
     review_status: 'draft' as const,
+    evidence_tier: 'auto_screen' as const,
     analyzed_at: now(),
-    financial_source: us ? ('SEC' as const) : ('东方财富' as const),
+    financial_source: financialSource,
     sector,
     business_type,
     ai_wall: profile.ai_wall,
     moat_direction: 'stable',
-    real_factor: profile.factor || (us ? '北美核心行业龙头' : 'A股核心行业龙头'),
+    real_factor: profile.factor || (us ? '北美核心行业龙头' : hk ? '港股核心行业龙头' : 'A股核心行业龙头'),
     sentinels: signals,
     analysis_notes: notes,
     forensic_summary: {
@@ -95,31 +130,41 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       revenue_b: s.rev_b,
       equity_b: s.equity_b,
       goodwill_b: s.goodwill_b,
+      goodwill_to_equity_pct: s.goodwill_to_equity_pct,
       ni_b: ni,
       diluted_shares_b: shares,
       cash_b: s.cash_b,
       debt_b: s.debt_b,
       fcf_ex_sbc_b: s.fcf_ex_sbc_b,
       ebit_margin_pct: s.ebit_margin_pct,
+      med_5y_opm_pct: s.med_5y_opm_pct,
       mkt_cap_b: s.mkt_cap_b,
       roic_pct: s.roic_pct,
       roe_pct: s.roe_pct,
       pe: s.pe,
       fcf_ex_sbc_yield_pct: s.fcf_ex_sbc_yield_pct,
+      fcf_to_ni_pct: s.fcf_to_ni_pct,
+      int_cov: s.int_cov,
       pos_ni_years: s.pos_ni_years,
       ev_ebit: s.ev_ebit,
       nd_ebitda: leverage,
-      ...(us ? { sbc_pct: s.sbc_pct } : 'is_financial' in s ? { bps: s.bps, pb: s.pb } : {}),
+      ...(us && 'sbc_pct' in s
+        ? { sbc_pct: s.sbc_pct }
+        : 'bps' in s && typeof s.bps === 'number'
+          ? { bps: s.bps, pb: 'pb' in s && typeof s.pb === 'number' ? s.pb : null }
+          : {}),
     },
   }
   const bs_date = s.bs_date || s.report_end
-  if (
-    (!us && 'is_financial' in s) ||
-    (us && (s.ebit_b == null || s.roic_pct == null) && s.roe_pct != null && s.equity_b > 0)
-  ) {
+  const isFinEntity =
+    ('is_financial' in s && !!s.is_financial) ||
+    (us && isFinancialSector(name, sector) && s.equity_b > 0)
+
+  if (isFinEntity && s.equity_b > 0) {
     const equity = round(us ? Math.max(s.equity_b - s.goodwill_b, s.equity_b * 0.45) : s.equity_b, 3)
     const raw = ni / equity,
-      latest = ((!us && s.latest_fy_roe_pct) || s.roe_pct || raw * 100) / 100,
+      latest =
+        ((!us && 'latest_fy_roe_pct' in s ? s.latest_fy_roe_pct : undefined) || s.roe_pct || raw * 100) / 100,
       normal = (s.roe_pct || latest * 100) / 100
     const ke = us
       ? rate(macro.us_10y_rf + 0.044, 0.09, 0.106)
@@ -132,7 +177,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       const g1_5 = rate(s.rev_cagr_pct ? (s.rev_cagr_pct / 100) * 0.65 : 0.055, 0.035, 0.085),
         g6_10 = rate(g1_5 * 0.65, 0.025, 0.055)
       notes.push(`轻资产金融 ROTE 超过 35%，按所有者盈余 ${oe0_b}B 估值，核查管理费及资金净流出。`)
-      signal('roe', '净资产收益率', s.roe_pct || 0, 20, '核查费率下滑或 AUM 净流出')
+      signal('roe', '净资产收益率', s.roe_pct || 0, 20, '核查费率下滑或 AUM 净流出', 'lt', '%', 'P0', 'roe_pct')
       return {
         ...shared,
         model_type: 'oe_anchor',
@@ -166,8 +211,12 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         round(raw * 100, 1),
         round(Math.max(10, raw * 100 - 4), 1),
         '核查承保盈利或资产质量',
+        'lt',
+        '%',
+        'P0',
+        'rote_pct',
       )
-      signal('pe', 'TTM 市盈率', s.pe || 0, 22, '核查估值', 'gt', 'x', 'P1')
+      signal('pe', 'TTM 市盈率', s.pe || 0, 22, '核查估值', 'gt', 'x', 'P1', 'pe')
     } else {
       shared.business_type = 'cash_cow'
       shared.real_factor = name.includes('银行') ? '中国银行净息差与宏观信贷周期' : '中国金融保险与资本市场周期'
@@ -177,8 +226,22 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         round(latest * 100, 1),
         round(Math.max(8, latest * 100 - 2.5), 1),
         '核查净息差与不良率',
+        'lt',
+        '%',
+        'P0',
+        'roe_pct',
       )
-      signal('pb', '市净率', s.pb || 0, 1.35, '核查银行保险估值', 'gt', 'x', 'P1')
+      signal(
+        'pb',
+        '市净率',
+        'pb' in s ? s.pb || 0 : 0,
+        1.35,
+        '核查银行保险估值',
+        'gt',
+        'x',
+        'P1',
+        'pb',
+      )
     }
     return {
       ...shared,
@@ -193,7 +256,13 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
           prob: 25,
           rote1: us
             ? rate(rote1 - 0.028, 0.09)
-            : rate(Math.min(rote1 - 0.025, ((s.min_5y_roe_pct || latest * 100) / 100) * 0.9), 0.065),
+            : rate(
+                Math.min(
+                  rote1 - 0.025,
+                  ((('min_5y_roe_pct' in s ? s.min_5y_roe_pct : undefined) || latest * 100) / 100) * 0.9,
+                ),
+                0.065,
+              ),
           rote2: rate(rote2 - 0.025, us ? 0.085 : 0.06),
           rotet: rate(rotet - 0.022, us ? 0.08 : 0.055),
           g1: rate(g1 - 0.02, us ? 0.025 : 0.02),
@@ -214,23 +283,34 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       },
     }
   }
+
   if (!s.rev_b || s.rev_b <= 0) throw Error('缺少有效营业收入')
   let rev = s.rev_b
-  const raw = s.ebit_margin_pct || 12,
-    mid = s.med_5y_rev_b
+  const tax = clamp((s.eff_tax_pct || (us ? 22 : 18)) / 100, 0.14, 0.28)
+  let raw = s.ebit_margin_pct
+  if (raw == null) {
+    raw = ni > 0 ? round((ni / (1 - tax) / rev) * 100, 1) : 10
+    notes.push(`缺少独立 EBIT 披露，按净利润反推 EBIT 率约 ${raw}%，须核对年报附注。`)
+  }
+  const mid = s.med_5y_rev_b
   let margin = raw
   if (median != null) {
     if (cycle) {
-      margin = Math.min(raw, Math.max(median, 3))
+      margin = Math.min(raw, Math.max(median, 1))
       if (mid && mid > 0 && s.ttm_vs_5y_rev_ratio > 1.25) {
         rev = round(0.45 * rev + 0.55 * mid)
         notes.push(`中周期营收回归，TTM ${s.rev_b}B 调整为 ${rev}B。`)
       }
     } else if (raw > median) margin = round(0.55 * raw + 0.45 * median)
+    else if (raw < median - 2 && quality >= 16 && s.pos_ni_years >= 5)
+      notes.push(
+        `疑似短期利润率低谷（TTM ${raw}% 低于 5Y 中位 ${median}%），自动估值偏保守，可在控制台试算 5Y 中位利润率 (${median}%)。`,
+      )
   }
   if (margin < raw - 0.5) notes.push(`中周期利润率回归，EBIT 率由 ${raw}% 下调至 ${margin}%。`)
-  const sbc = us ? s.sbc_pct : 0,
-    opm = clamp((margin - sbc * 0.85) / 100, 0.04, 0.72),
+  const sbc = us && 'sbc_pct' in s ? s.sbc_pct : 0
+  // Lower clamp relaxed from 4% to 0.5% so low-margin distributors (e.g. COR/MCK 1.2%~1.5%) are not inflated 3x.
+  const opm = clamp((margin - sbc * 0.85) / 100, 0.005, 0.72),
     hist = s.rev_cagr_pct
   const y1 = cycle
     ? clamp(((hist || 3.5) / 100) * 0.4, 0.02, 0.048)
@@ -239,17 +319,16 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       : 0.048
   const y10 = cycle ? clamp(y1 * 0.65, 0.02, 0.032) : hist != null ? clamp(y1 * 0.48, 0.025, 0.042) : 0.028
   const g = cycle || !us ? 0.025 : 0.0275
-  let cap = clamp((s.capex_pct || 3.5) / 100, 0.01, 0.22)
-  const da = us ? clamp((s.da_pct || 3) / 100, 0.008, 0.16) : clamp(cap * 0.68, 0.025, 0.095)
+  let cap = clamp((s.capex_pct || 3.5) / 100, 0.005, 0.22)
+  const da = us ? clamp((s.da_pct || 3) / 100, 0.005, 0.16) : clamp(cap * 0.68, 0.02, 0.095)
   const maxCap = da + Math.max(0.02, y1 * 0.65)
   if (cap > maxCap) {
     cap = maxCap
     notes.push(`资本开支按折旧与增长再投资归一化至 ${round(cap * 100)}%。`)
   }
-  const tax = clamp((s.eff_tax_pct || (us ? 22 : 18)) / 100, 0.14, 0.28),
-    nwc = us ? 0.08 : 0.1
+  const nwc = us ? 0.08 : 0.1
   const ronic = round(
-    clamp((((us && s.rotic_pct) || s.roic_pct || 18) / 100) * 0.75, 0.13, cycle ? 0.2 : 0.32),
+    clamp((((us && 'rotic_pct' in s ? s.rotic_pct : null) || s.roic_pct || 18) / 100) * 0.75, 0.13, cycle ? 0.2 : 0.32),
     3,
   )
   const wacc = rate(
@@ -264,7 +343,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   const ke = rate(wacc + (us ? ((leverage || 0) > 0.5 ? 0.005 : 0.002) : 0.004))
   let reserve = round(Math.min(s.cash_b, rev * 0.03), 3),
     nci = s.nci_b
-  if (!us && s.nwc_b < 0) {
+  if (!us && 'nwc_b' in s && s.nwc_b < 0) {
     const protectedCash = Math.min(s.cash_b, reserve - s.nwc_b * 0.65)
     if (protectedCash > reserve) {
       notes.push('负营运资金护栏，扣留供应商占款。')
@@ -273,24 +352,50 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   }
   const ebit = rev * opm,
     nopat = ebit * (1 - tax)
-  if (!us && s.nci_profit_share_pct >= 5) {
+  if (!us && 'nci_profit_share_pct' in s && s.nci_profit_share_pct >= 5) {
     nci = round(Math.max(nci, nopat * (s.nci_profit_share_pct / 100) * 8), 3)
     if (nci > s.nci_b) notes.push(`少数股东权益按经济口径扣减 ${nci}B。`)
   }
-  const scale = Math.min(1, ebit / Math.max((s.rev_b * Math.max(raw, 1)) / 100, 0.01)),
+  const scale = Math.min(1, ebit / Math.max((s.rev_b * Math.max(raw, 0.5)) / 100, 0.01)),
     fcf = s.fcf_ex_sbc_b
   const dist = round(
     fcf && fcf > 0 ? (ni > 0 ? Math.min(fcf, ni * 1.1) : fcf) * scale : Math.max(nopat * 0.78, 0.01),
     3,
   )
+  const standardLabel = us
+    ? 'accounting_standard' in s && s.accounting_standard === 'IFRS'
+      ? 'IFRS 20-F'
+      : 'US GAAP'
+    : hk
+      ? 'HKFRS'
+      : 'CAS'
   notes.push(
-    `${us ? 'US GAAP' : 'CAS'} · 常态 EBIT 率 ${round(opm * 100)}% · ${us ? 'SBC 占营收 ' + sbc + '%' : '筹资利息 ' + s.cas_interest_b + 'B'} · WACC ${round(wacc * 100)}%。`,
+    `${standardLabel} · 常态 EBIT 率 ${round(opm * 100)}% · ${us ? 'SBC 占营收 ' + sbc + '%' : '筹资利息 ' + ('cas_interest_b' in s ? s.cas_interest_b : 0) + 'B'} · WACC ${round(wacc * 100)}%。`,
   )
   const growth = series(y1, y10),
-    margins = series(opm, clamp(opm * (cycle ? 0.98 : 1.01), 0.04, 0.73))
-  const trough = min != null && min > 0 ? Math.max(0.025, min / 100) : Math.max(0.03, opm - 0.035)
-  const bearMargin = Math.min(Math.max(0.03, opm - 0.028), Math.max(0.03, trough * 0.95 + opm * 0.05))
-  signal('opm', '主业营业利润率', raw, round(Math.max(4, raw - 3), 1), '重审护城河与定价权')
+    margins = series(opm, clamp(opm * (cycle ? 0.98 : 1.01), 0.005, 0.73))
+  const bearMargin =
+    opm < 0.04
+      ? Math.max(0.005, opm * 0.75)
+      : (() => {
+          const trough = min != null && min > 0 ? Math.max(0.005, min / 100) : Math.max(0.005, opm - 0.035)
+          return Math.min(Math.max(0.005, opm - 0.028), Math.max(0.005, trough * 0.95 + opm * 0.05))
+        })()
+  // In cyclical downturns, CapEx scales down toward maintenance D&A rather than staying rigidly elevated.
+  const bearCapex = cycle
+    ? Math.max(0.008, Math.min(cap, Math.max(da * 0.9, cap * 0.75)))
+    : Math.min(0.22, cap + 0.004)
+  signal(
+    'opm',
+    '主业营业利润率',
+    raw,
+    round(Math.max(0.5, raw < 5 ? raw * 0.8 : raw - 3), 1),
+    '重审护城河与定价权',
+    'lt',
+    '%',
+    'P0',
+    'opm_pct',
+  )
   signal(
     'fcf-conv',
     '真实 FCF / 净利润转化率',
@@ -300,9 +405,20 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     'lt',
     '%',
     'P1',
+    'fcf_to_ni_pct',
   )
   if (leverage != null)
-    signal('lev', us ? '广义净债 / EBITDA' : '净债 / EBITDA', leverage, 2.2, '复核资本配置', 'gt', 'x', 'P1')
+    signal(
+      'lev',
+      us ? '广义净债 / EBITDA' : '净债 / EBITDA',
+      leverage,
+      2.2,
+      '复核资本配置',
+      'gt',
+      'x',
+      'P1',
+      'nd_ebitda',
+    )
   return {
     ...shared,
     model_type: 'fcff_dcf',
@@ -344,7 +460,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         dnwc_pct: rate(nwc + 0.02),
         rev_growths: growth.map((v) => rate(v - 0.022, 0)),
         ebit_margins: series(bearMargin),
-        capex_pcts: series(Math.min(0.22, cap + 0.004)),
+        capex_pcts: series(bearCapex),
       },
       bull: {
         prob: 20,
@@ -357,7 +473,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         dnwc_pct: rate(nwc - 0.02, 0.04),
         rev_growths: growth.map((v) => rate(v + 0.018, 0, 0.12)),
         ebit_margins: margins.map((v) => rate(v + 0.016, 0, 0.75)),
-        capex_pcts: series(Math.max(0.008, cap - 0.003)),
+        capex_pcts: series(Math.max(0.005, cap - 0.003)),
       },
     },
   }

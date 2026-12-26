@@ -1,11 +1,27 @@
-import { useState } from 'react'
-import { ArrowUpRight, ChevronRight, ShieldAlert, ClipboardList, BookOpen, TrendingUp } from 'lucide-react'
+import { useState, useEffect } from 'react'
+import { ArrowUpRight, ChevronRight, ShieldAlert, ClipboardList, BookOpen, TrendingUp, Zap } from 'lucide-react'
 import type { Monitor, Row } from '../screener/portfolio.js'
+import type { Scan } from '../screener/market.js'
 import { gateNames } from '../screener/valuation.js'
-import { Stock, Table, num, pct, type Col, type Open } from './common.js'
+import { isReviewDue } from '../lib/review.js'
+import { symbolKey } from '../screener/model.js'
+import {
+  api,
+  convertible,
+  errorText,
+  Stock,
+  Table,
+  num,
+  pct,
+  type Admin,
+  type Col,
+  type Listing,
+  type Open,
+} from './common.js'
 import { Gate, ops, businesses } from './research.js'
 
 type Props = { data: Monitor; open: Open }
+const tierLabels = { audited_preset: '精算', xiheng_report: '报告', auto_screen: '初筛' }
 export function Ladder({
   rows,
   open,
@@ -19,7 +35,30 @@ export function Ladder({
 }) {
   const [strict, setStrict] = useState(false)
   const columns: Col<Row>[] = [
-    ['标的', (r) => <Stock item={r} open={open} />, (r) => r.symbol],
+    [
+      '标的',
+      (r) => (
+        <>
+          <Stock item={r} open={open} />
+          {!compact && (
+            <div className="inline">
+              <small className="badge">{tierLabels[r.evidence_tier]}</small>
+              {r.external_rating && (
+                <small className="badge positive">
+                  {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
+                  {r.external_rating.moat ? ' ' + r.external_rating.moat : ''}
+                </small>
+              )}
+              {r.report_updated && <small className="badge watch">报告已更新</small>}
+              {r.staleness_days != null && r.staleness_days > 120 && (
+                <small className="badge danger">账龄 {r.staleness_days}天</small>
+              )}
+            </div>
+          )}
+        </>
+      ),
+      (r) => r.symbol,
+    ],
     [draft ? '初筛结论' : '终审结论', (r) => <Gate v={r} />, (r) => r.draft_verdict || r.gate_status],
     [
       '价格',
@@ -55,6 +94,12 @@ export function Ladder({
   ]
   if (!compact)
     columns.push(
+      [
+        '隐含 10Y 增速',
+        (r) =>
+          r.implied_10y_rev_cagr_pct != null ? r.implied_rev_bound + pct(r.implied_10y_rev_cagr_pct) : '—',
+        (r) => r.implied_10y_rev_cagr_pct,
+      ],
       ['超额回报', (r) => pct(r.excess_irr_over_wacc_pct), (r) => r.excess_irr_over_wacc_pct],
       ['分型 / AI', (r) => businesses[r.business_type] + ' · ' + r.ai_wall, (r) => r.ai_wall],
       draft
@@ -102,12 +147,54 @@ export function Ladder({
     />
   )
 }
-export function Home({ data: m, open, count }: { count: number } & Props) {
+export function Home({
+  data: m,
+  open,
+  count,
+  reports = [],
+  admin,
+  onMonitor,
+}: {
+  count: number
+  reports?: Listing[]
+  admin?: Admin
+  onMonitor?: (next: Monitor, msg: string) => void
+} & Props) {
   const [ten, setTen] = useState(false)
+  const [autoBusy, setAutoBusy] = useState('')
+  const [scan, setScan] = useState<Scan | null>(null)
+  useEffect(() => {
+    api<{ scan: Scan | null }>('scan')
+      .then((d) => setScan(d.scan))
+      .catch(() => {})
+  }, [])
   const metric = ten ? 'fixed_mult_irr_pct' : 'strict_perp_irr_pct'
   const top = [...m.ranked].sort((a, b) => b[metric] - a[metric]).slice(0, 8)
   const max = Math.max(15, Math.ceil(Math.max(...top.map((t) => t[metric])) / 5) * 5)
   const alerts = m.sentinels.filter((s) => s.breached)
+  const allRows = [...m.ranked, ...m.draft_ranked]
+  const existingSet = new Set(allRows.map((r) => r.symbol))
+  const buyZone = m.ranked.filter((r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER')
+  const unimportedReports = reports.filter((r) => convertible(r) && !existingSet.has(symbolKey(r.symbol)))
+  const updatedReports = allRows.filter((r) => r.report_updated)
+  const staleRows = allRows.filter((r) => r.staleness_days != null && r.staleness_days > 120)
+  const freshUndervalued = (scan?.passed || []).filter(
+    (r) => !existingSet.has(r.symbol) && (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
+  )
+  const dueReviews = (admin?.targets || []).filter((t) => t.hasAnalysis && isReviewDue(t.nextReviewAt))
+
+  async function runAuto(label: string, fn: () => Promise<void>) {
+    if (autoBusy) return
+    setAutoBusy(label)
+    try {
+      await fn()
+    } catch (e) {
+      onMonitor?.(m, errorText(e))
+    } finally {
+      setAutoBusy('')
+    }
+  }
+
   const cards = [
     ['library', '析衡报告', BookOpen, count],
     ['draft', '待核验候选', ClipboardList, m.draft_ranked.length],
@@ -127,6 +214,90 @@ export function Home({ data: m, open, count }: { count: number } & Props) {
             <strong>{n}</strong>
           </a>
         ))}
+      </div>
+      <div className="card padded">
+        <div className="between wrap">
+          <div className="inline">
+            <Zap size={16} />
+            <h2>今日自动化待办</h2>
+            <small className="muted">自动聚合买点、同步与风控，减少逐页翻查</small>
+          </div>
+          <div className="inline">
+            {(unimportedReports.length > 0 || updatedReports.length > 0) && (
+              <button
+                disabled={!!autoBusy}
+                onClick={() =>
+                  runAuto('同步报告中…', async () => {
+                    const r = await api<{ imported: string[]; updated: string[]; monitor: Monitor }>(
+                      'reports/sync-all',
+                      {},
+                    )
+                    onMonitor?.(
+                      r.monitor,
+                      `已同步报告：新带入 ${r.imported.length} 只，更新 ${r.updated.length} 只`,
+                    )
+                  })
+                }
+              >
+                {autoBusy === '同步报告中…'
+                  ? autoBusy
+                  : `一键同步报告 (${unimportedReports.length + updatedReports.length})`}
+              </button>
+            )}
+            {staleRows.length > 0 && (
+              <button
+                disabled={!!autoBusy}
+                onClick={() =>
+                  runAuto('刷新陈旧财报…', async () => {
+                    const r = await api<{ refreshed: string[]; failed: string[]; monitor: Monitor }>(
+                      'refresh-stale-financials',
+                      { max_days: 120 },
+                    )
+                    onMonitor?.(
+                      r.monitor,
+                      `已刷新 ${r.refreshed.length} 只陈旧财报${r.failed.length ? `（跳过 ${r.failed.length} 只）` : ''}`,
+                    )
+                  })
+                }
+              >
+                {autoBusy === '刷新陈旧财报…' ? autoBusy : `一键刷新陈旧财报 (${staleRows.length})`}
+              </button>
+            )}
+            {freshUndervalued.length > 0 && (
+              <button
+                className="primary"
+                disabled={!!autoBusy}
+                onClick={() =>
+                  runAuto('导入低估候选…', async () => {
+                    const r = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', { limit: 5 })
+                    onMonitor?.(r.monitor, `已一键导入 ${r.added.length} 只低估候选：${r.added.join('、')}`)
+                  })
+                }
+              >
+                {autoBusy === '导入低估候选…'
+                  ? autoBusy
+                  : `一键导入低估发现 (${Math.min(5, freshUndervalued.length)}/${freshUndervalued.length})`}
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="inline wrap">
+          {buyZone.length > 0 ? (
+            buyZone.slice(0, 5).map((r) => (
+              <button key={r.symbol} onClick={() => open(r.symbol)}>
+                <b className="green">{r.gate_status === 'GATE_2_ADD_CORE' ? 'G2' : 'G1'}</b> {r.symbol}{' '}
+                MoS {pct(r.mos_pct)} · IRR {pct(r.strict_perp_irr_pct)}
+              </button>
+            ))
+          ) : (
+            <small className="muted">当前无终审标的触及 Gate 1/2 买点</small>
+          )}
+          {dueReviews.length > 0 && (
+            <a className="badge watch" href="#admin">
+              {dueReviews.length} 份深度报告复核到期 →
+            </a>
+          )}
+        </div>
       </div>
       <div className="overview">
         <div className="card" id="chart">
@@ -239,10 +410,23 @@ export function Risk({ data: m, open }: Props) {
     <>
       <div className="risk-grid">
         <div className="card padded">
-          <h2>宏观因子集中度</h2>
+          <h2>宏观因子与持仓集中度</h2>
           <p className="muted">
-            根据终审 Gate 1 / 2 的 5 / 10 份示意权重计算，虚线为 {cap}% 上限。实际持仓需单独核对。
+            根据终审 Gate 1 / 2 的 5 / 10 份示意权重计算，因子上限 {cap}% · 单股上限{' '}
+            {m.factor_audit.max_single_stock_cost_pct}% · 前三合计上限 {m.factor_audit.max_top3_pct}%。
           </p>
+          {m.factor_audit.actionable_count > 0 && (
+            <p>
+              达门槛 {m.factor_audit.actionable_count} 只 · 单股最高{' '}
+              <b>{pct(m.factor_audit.max_single_share_pct)}</b> · 前三大合计{' '}
+              <b>{pct(m.factor_audit.top3_share_pct)}</b>
+            </p>
+          )}
+          {m.factor_audit.warnings.map((w) => (
+            <p key={w} className="callout danger">
+              {w}
+            </p>
+          ))}
           {!m.factor_audit.factors.length && <p>暂无达到门槛的标的</p>}
           {m.factor_audit.factors.map((f) => (
             <div key={f.real_factor} className="factor">
@@ -277,7 +461,10 @@ export function Risk({ data: m, open }: Props) {
                 <button className="link" onClick={() => open(a.symbol)}>
                   {a.name} · {a.symbol}
                 </button>
-                <b>H 股折价 {pct(a.h_discount_pct)}</b>
+                <div className="inline">
+                  <span className="badge">{a.review_status === 'verified' ? '终审' : '候选'}</span>
+                  <b>H 股折价 {pct(a.h_discount_pct)}</b>
+                </div>
               </div>
               <p>
                 ¥ {num(a.a_price_cny)} / HK$ {num(a.h_price_hkd)} · 股息率 {pct(a.dividend_yield_pct)}

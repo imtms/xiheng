@@ -92,7 +92,9 @@ try {
   })
   const draft = { symbol: 'LII', revision: 1, changes: { base_wacc_pct: 10.18 }, status: 'draft' }
   const trial = await post('calibrate/preview', { symbol: draft.symbol, changes: draft.changes, price: 90 })
-  assert.equal((await trial.json()).price, 90)
+  const trialData = await trial.json()
+  assert.equal(trialData.price, 90)
+  assert.equal(typeof trialData.implied_10y_rev_cagr_pct, 'number')
   assert.equal((await post('watchlist/update', { ...draft, price: 90 })).status, 400)
   assert.equal((await post('watchlist/update', { ...draft, symbol: 'CB', status: 'verified' })).status, 400)
   assert.equal((await (await post('bark/test', {})).json()).sent, false)
@@ -120,6 +122,114 @@ try {
   assert.equal(loaded.target.lab.origin.model_type, 'fcff_dcf')
   assert.equal(loaded.quote.price, 100)
   assert.equal((await post('watchlist/update', labDraft)).status, 409)
+  // Verify Morningstar external ratings import & reverse-DCF implied 10Y growth exposure.
+  const imported = await (
+    await post('ratings/import', {
+      csv: 'Ticker,Morningstar Rating,Economic Moat,Fair Value\nLII,4,Wide,410\n',
+      source: 'Morningstar',
+    })
+  ).json()
+  assert.equal(imported.imported, 1)
+  assert.ok(imported.matched_targets.includes('LII'))
+  const monAfter = await (await fetch(base + '/api/screener/monitor')).json()
+  const liiRow = [...monAfter.ranked, ...monAfter.draft_ranked].find((r: { symbol: string }) => r.symbol === 'LII')
+  assert.equal(liiRow.external_rating.moat, 'Wide')
+  assert.equal(liiRow.external_rating.star_rating, 4)
+  // Verify zero-click batch import from fresh scan treats price as live (historical: false)
+  const scanPath = path.join(work, 'screener/runs/latest_scan.json')
+  await mkdir(path.dirname(scanPath), { recursive: true })
+  const freshAt = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' ')
+  await writeFile(
+    scanPath,
+    JSON.stringify({
+      generated_at: freshAt,
+      strict: true,
+      passed: [
+        {
+          symbol: 'DECK',
+          name: 'Deckers Outdoor',
+          market: 'US',
+          currency: 'USD',
+          accounting_standard: 'US-GAAP',
+          price: 100,
+          report_end: '2026-09-30',
+          bs_date: '2026-09-30',
+          mkt_cap_b: 15,
+          ev_b: 13.5,
+          rev_b: 5.5,
+          ebit_b: 1.25,
+          ni_b: 1.0,
+          cfo_b: 1.2,
+          da_b: 0.1,
+          true_capex_b: 0.12,
+          soft_capex_b: 0,
+          sbc_b: 0.05,
+          fcf_ex_sbc_b: 1.03,
+          cash_b: 1.6,
+          debt_b: 0.1,
+          op_lease_b: 0.2,
+          equity_b: 2.5,
+          negative_equity: false,
+          goodwill_b: 0.05,
+          goodwill_to_equity_pct: 2,
+          nci_b: 0,
+          diluted_shares_b: 0.15,
+          net_debt_b: -1.5,
+          broad_net_debt_b: -1.3,
+          roic_pct: 38,
+          rotic_pct: 40,
+          roe_pct: 40,
+          rev_cagr_pct: 14,
+          ebit_margin_pct: 22.7,
+          med_5y_opm_pct: 20,
+          min_5y_opm_pct: 17,
+          max_5y_opm_pct: 23,
+          med_5y_rev_b: 4.2,
+          ttm_vs_5y_rev_ratio: 1.3,
+          is_peak_cycle: false,
+          sbc_pct: 0.9,
+          capex_pct: 2.2,
+          da_pct: 1.8,
+          eff_tax_pct: 22,
+          pe: 15,
+          ev_ebit: 10.8,
+          fcf_ex_sbc_yield_pct: 6.9,
+          nd_ebitda: -1.1,
+          broad_nd_ebitda: -0.9,
+          int_cov: 99,
+          fcf_to_ni_pct: 103,
+          pos_ni_years: 5,
+          pos_cfo_years: 5,
+          red_flags: [],
+          passed: true,
+          fail_reasons: [],
+          warnings: [],
+          triage_score: 35,
+          indices: ['SP500'],
+          sector: 'Consumer Discretionary',
+          base_val: 145,
+          mos_pct: 31,
+          strict_perp_irr_pct: 14.2,
+          implied_10y_rev_cagr_pct: -2.1,
+          draft_verdict: '初估值得精算',
+        },
+      ],
+      rejected: [],
+      stats: {
+        markets: ['US'],
+        universe_counts: { US: 1 },
+        scanned_target_count: 1,
+        skipped_by_cap_count: 0,
+        fetched_financials_count: 1,
+        passed_count: 1,
+        rejected_count: 0,
+      },
+    }),
+  )
+  const batch = await (await post('watchlist/add-batch', { limit: 5 })).json()
+  assert.deepEqual(batch.added, ['DECK'])
+  const deckDetail = await (await fetch(base + '/api/screener/target/DECK')).json()
+  assert.equal(deckDetail.quote.historical, false)
   assert.equal((await fetch(base + '/data/screener/portfolio.json')).status, 404)
   assert.equal(await readFile(path.join(frontend, 'public/data/index.json'), 'utf8'), initialManifest)
   const preview = await fetch(`${base}/preview/AAPL`, { redirect: 'manual' })

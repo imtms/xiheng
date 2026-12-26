@@ -1,4 +1,5 @@
 import { analyzeRiskModule, analyzeSymbol } from './analyzer.js'
+import { forensicBriefFor } from '../screener/service.js'
 import type { ReviewSource } from '../lib/review.js'
 import { deleteAnalysis, pushAnalyses, readAnalysis, saveAnalysis } from './repository.js'
 import {
@@ -99,7 +100,7 @@ const executeAnalysis = async ({ symbol, mode }: AnalysisJob) => {
       return
     }
 
-    const result = await analyzeSymbol(symbol)
+    const result = await analyzeSymbol(symbol, forensicBriefFor(symbol))
     const completedAt = new Date().toISOString()
     await saveAnalysis(result.analysis)
     await updateTask(symbol, {
