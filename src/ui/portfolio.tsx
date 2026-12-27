@@ -28,6 +28,7 @@ type Props = { data: Monitor; open: Open; watch: Open }
 const tierLabels = { legacy: '历史研究', audited_preset: '精算', xiheng_report: '报告', auto_screen: '初筛' }
 export function Ladder({
   rows,
+  removedPresets = [],
   launch,
   addManual,
   open,
@@ -39,6 +40,7 @@ export function Ladder({
   draft = false,
 }: {
   rows: Row[]
+  removedPresets?: string[]
   launch?: (symbol: string) => void
   addManual?: () => void
   open: Open
@@ -166,6 +168,20 @@ export function Ladder({
     onMonitor?.(next, msg)
     return msg
   }
+  const [restoring, setRestoring] = useState(false)
+  async function restore(symbol: string) {
+    if (restoring || !symbol || !confirm('用预置参数将 ' + symbol + ' 重新加入候选研究？不会自动恢复跟踪。'))
+      return
+    setRestoring(true)
+    try {
+      const next = await api<Monitor>('watchlist/restore-preset', { symbol, revision })
+      onMonitor?.(next, symbol + ' 已重新加入候选研究')
+    } catch (e) {
+      alert(errorText(e))
+    } finally {
+      setRestoring(false)
+    }
+  }
   const focus: Record<string, string> = {
     '#ready': '待确认',
     '#needsAI': '缺少 AI 报告',
@@ -210,11 +226,10 @@ export function Ladder({
               {
                 label: '移出研究',
                 danger: true,
-                can: (r) => !r.preset,
                 confirm: (rs) =>
                   '移出 ' +
                   rs.length +
-                  ' 只研究并删除其私人模型、观察条件和历史？保留原报告。预置标的不可移出。',
+                  ' 只标的并删除其私人模型、观察条件和历史？原报告会保留，自动同步将跳过这些标的。',
                 run: (rs) => change(rs, 'remove'),
               },
             ]
@@ -262,7 +277,24 @@ export function Ladder({
                   : '价格达标需原始和当前估值均过门槛、隐含 IRR 高于 10%，且无待处理风险。'}
               </small>
             </div>
-            {draft && <button onClick={addManual}>仅建财报初估</button>}
+            {draft && (
+              <div className="inline">
+                {!!removedPresets.length && (
+                  <select
+                    aria-label="重新加入已移出的预置标的"
+                    disabled={restoring}
+                    value=""
+                    onChange={(e) => restore(e.target.value)}
+                  >
+                    <option value="">重新加入预置标的</option>
+                    {removedPresets.map((s) => (
+                      <option key={s}>{s}</option>
+                    ))}
+                  </select>
+                )}
+                <button onClick={addManual}>仅建财报初估</button>
+              </div>
+            )}
           </div>
         )
       }

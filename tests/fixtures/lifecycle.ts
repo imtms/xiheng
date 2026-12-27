@@ -43,11 +43,11 @@ assert.throws(() => commit(invalid, 1), Conflict)
 assert.throws(() => commit({ ...load(), revision: 2 }, 1), Conflict)
 const old = watchView('LII')
 update('LII', 1, {}, 'draft')
-update('LII', 2, {}, 'remove')
+update('LII', 2, {}, 'reset')
 assert.equal(targets(load()).get('LII')?.review_status, 'draft')
 assert.throws(() => watchView('LII'), Conflict)
 update('LII', 3, {}, 'verified')
-update('LII', 4, {}, 'remove')
+update('LII', 4, {}, 'reset')
 assert.notEqual(watchView('LII').version, old.version)
 assert.throws(
   () => changeWatch('LII', { action: 'pause', id: old.entries[0].id, version: old.version }),

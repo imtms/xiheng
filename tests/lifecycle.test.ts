@@ -37,6 +37,24 @@ test('equivalent security codes cannot coexist in custom records', () => {
   )
 })
 
+test('removed presets stay out of monitoring and re-imports require their own evidence', () => {
+  const s = initial()
+  const ssd = presets.find((t) => t.symbol === 'SSD')!
+  s.quotes[ssd.quote_code] = { price: 100, change_pct: 0 }
+  s.removedSymbols = ['SSD']
+  const removed = monitor(s)
+  assert.ok(!removed.researchSymbols.includes('SSD'))
+  assert.deepEqual(removed.removedPresets, ['SSD'])
+  assert.ok(!removed.watchTargets.some((t) => t.symbol === 'SSD'))
+  assert.ok(!removed.observations.some((t) => t.symbol === 'SSD'))
+  s.removedSymbols = []
+  for (const evidence_tier of ['auto_screen', 'xiheng_report'] as const) {
+    s.custom = [{ ...ssd, evidence_tier, source: 'custom', review_status: 'draft' }]
+    const r = monitor(s).draft_ranked[0]
+    assert.ok(!r.decision.ready && r.decision.needsAI && !r.decision.actionable)
+  }
+})
+
 test('isolated state transitions, concurrent report writes and failed task persistence', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'xiheng-lifecycle-'))
   try {

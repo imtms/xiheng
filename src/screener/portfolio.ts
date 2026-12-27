@@ -48,8 +48,15 @@ export const initial = (): State => ({
   generated_at: '',
   warning: '',
 })
+// Scans and reports explicitly reimported after removal must pass their own evidence checks.
+// Legacy preset overrides may have no stored evidence tier.
+export function presetBasis(t: Target) {
+  if (t.evidence_tier === 'auto_screen' || t.evidence_tier === 'xiheng_report') return undefined
+  return presets.find((p) => p.symbol === t.symbol)
+}
 export function targets(state: State) {
-  const map = new Map(presets.map((t) => [t.symbol, t]))
+  const removed = new Set(state.removedSymbols)
+  const map = new Map(presets.filter((t) => !removed.has(t.symbol)).map((t) => [t.symbol, t]))
   for (const t of state.custom)
     map.set(t.symbol, { ...t, source: 'custom', overrides_preset: presets.some((p) => p.symbol === t.symbol) })
   return map
@@ -169,7 +176,7 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
     const report_updated = newerReport(t, latest)
     const date = valuationDate(t, q, state.generated_at)
     const current = evaluate(targetWithRating, q.price, state.macro, date)
-    const preset = presets.find((p) => p.symbol === t.symbol)
+    const preset = presetBasis(t)
     const source = preset ?? evidence?.native
     let original: Evaluation | undefined
     if (source)
@@ -235,6 +242,7 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
       ranked.filter((r) => r.decision.actionable).map((r) => ({ ...r, gate_status: r.decision.gate })),
     ),
     removedSymbols: state.removedSymbols ?? [],
+    removedPresets: presets.filter((t) => state.removedSymbols?.includes(t.symbol)).map((t) => t.symbol),
     researchSymbols: members.map((t) => t.symbol),
     sentinels: observations.filter((s) => s.status !== '已暂停'),
     observations,

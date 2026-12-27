@@ -5,6 +5,8 @@ import {
   addBatchFromScan,
   changeScanList,
   reviewBatch,
+  restorePreset,
+  find,
   Conflict,
   detail,
   decisionInputs,
@@ -151,9 +153,21 @@ router.post('/watchlist/update', async (req, res) => {
   const p = z.strictObject({ symbol, revision, changes, plan, status: stage }).parse(req.body)
   res.json(update(p.symbol, p.revision, p.changes, p.status, p.plan, await decisionInputs()))
 })
-router.post('/watchlist/remove', (req, res) => {
+router.post('/watchlist/reset', async (req, res) => {
   const p = z.strictObject({ symbol, revision }).parse(req.body)
-  res.json(update(p.symbol, p.revision, {}, 'remove'))
+  res.json(update(p.symbol, p.revision, {}, 'reset', undefined, await decisionInputs()))
+})
+router.post('/watchlist/restore-preset', (req, res) => {
+  const p = z.strictObject({ symbol, revision }).parse(req.body)
+  res.json(restorePreset(p.symbol, p.revision))
+})
+router.post('/watchlist/remove', async (req, res) => {
+  const p = z.strictObject({ symbol, revision, confirmPreset: z.boolean().optional() }).parse(req.body)
+  // Older tabs sent "remove" when users clicked "恢复预置". Never delete on such a request.
+  const t = find(load(), p.symbol)
+  if (!p.confirmPreset && (t.source === 'preset' || t.overrides_preset))
+    throw new Conflict('预置标的的移出与重置操作已分开，请刷新页面后重新选择')
+  res.json(update(p.symbol, p.revision, {}, 'remove', undefined, await decisionInputs()))
 })
 router.get('/universe', async (req, res) => res.json(await universe(market.parse(req.query.market))))
 router.get('/scan', (req, res) => {

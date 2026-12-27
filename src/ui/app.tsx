@@ -411,6 +411,7 @@ function App() {
               }}
               queue={queue}
               rows={view === 'draft' ? data.draft_ranked : data.ranked}
+              removedPresets={data.removedPresets}
               draft={view === 'draft'}
               revision={data.revision}
               onMonitor={props.onMonitor}

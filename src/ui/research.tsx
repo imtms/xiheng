@@ -242,15 +242,15 @@ export function Research({
   } catch (e) {
     error = errorText(e)
   }
-  async function persist(status: 'draft' | 'verified' | 'remove') {
+  async function persist(status: 'draft' | 'verified' | 'remove' | 'reset') {
     if (busy) return
     const remove = status === 'remove'
+    const reset = status === 'reset'
+    if (reset && !confirm('放弃自定义校准并恢复预置参数？研究阶段和观察记录保持不变。')) return
     if (
       remove &&
       !confirm(
-        t.overrides_preset
-          ? '放弃自定义校准并恢复预置参数？当前研究阶段不变。'
-          : '移除此标的及其私人观察记录？原报告会保留，批量同步将跳过它，可手动重新带入。',
+        '从研究中移出 ' + t.symbol + ' 并删除私人模型、观察条件和历史？原报告会保留，自动同步将跳过此标的。',
       )
     )
       return
@@ -263,21 +263,25 @@ export function Research({
       return
     setBusy(true)
     try {
-      const result = await api<Monitor>('watchlist/' + (remove ? 'remove' : 'update'), {
+      const result = await api<Monitor>('watchlist/' + (remove || reset ? status : 'update'), {
         symbol: t.symbol,
         revision: d.revision,
-        ...(remove ? {} : { changes: change, status, plan }),
+        ...(remove
+          ? { confirmPreset: !!(t.overrides_preset || t.source === 'preset') }
+          : reset
+            ? {}
+            : { changes: change, status, plan }),
       })
       saved(
         result,
         t.symbol +
-          (remove
-            ? t.overrides_preset
-              ? ' 已恢复预置'
-              : ' 已移出研究池'
-            : status === 'verified'
-              ? ' 已保存至最终列表'
-              : ' 已保存至候选研究'),
+          (reset
+            ? ' 已恢复预置参数'
+            : remove
+              ? ' 已移出研究'
+              : status === 'verified'
+                ? ' 已保存至最终列表'
+                : ' 已保存至候选研究'),
       )
     } catch (e) {
       setFeedback(errorText(e))
@@ -691,9 +695,12 @@ export function Research({
         </section>
       </div>
       <footer>
-        {t.source === 'custom' && (
-          <button className="link negative" disabled={busy} onClick={() => persist('remove')}>
-            {t.overrides_preset ? '恢复预置' : '移出研究'}
+        <button className="link negative" disabled={busy} onClick={() => persist('remove')}>
+          移出研究
+        </button>
+        {t.overrides_preset && (
+          <button className="link" disabled={busy} onClick={() => persist('reset')}>
+            恢复预置参数
           </button>
         )}
         {step > 0 && (

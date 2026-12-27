@@ -16,6 +16,7 @@ import {
   initial,
   isHistorical,
   presets,
+  presetBasis,
   monitor,
   targets,
   stateSchema,
@@ -82,7 +83,8 @@ function acquireLock(lock: string) {
   throw new Conflict('工作台正在写入，请稍后刷新重试')
 }
 
-type Transition = { symbols: string[]; status: Target['review_status'] | 'remove' } | 'initial-import'
+type ReviewAction = Target['review_status'] | 'remove' | 'reset'
+type Transition = { symbols: string[]; status: ReviewAction } | 'initial-import'
 
 // Only an explicit review action may change an existing stage. Automatic writers can add drafts.
 function checkTransition(before: State, after: State, action?: Transition) {
@@ -247,7 +249,7 @@ export function update(
   symbol: string,
   revision: number,
   changes: Changes,
-  status: Target['review_status'] | 'remove',
+  status: ReviewAction,
   plan?: Plan,
   evidence?: Map<string, Evidence>,
 ) {
@@ -272,34 +274,29 @@ export function reviewBatch(
   for (const symbol of symbols) {
     const t = find(s, symbol)
     if (t.review_status !== from) throw new Conflict(symbol + ' 已不在原阶段，请刷新')
-    if (status === 'remove' && presets.some((p) => p.symbol === symbol))
-      throw Error(symbol + ' 是预置标的，请单独恢复预置')
     applyReview(s, t, status)
   }
   return commit(s, revision, { ratings: loadExternalRatings(), evidence }, { symbols, status })
 }
 
 // A batch changes the stage only. Preserve the user's calibrated model exactly.
-function applyReview(
-  s: State,
-  t: Target,
-  status: Target['review_status'] | 'remove',
-  changes?: Changes,
-  plan?: Plan,
-) {
+function applyReview(s: State, t: Target, status: ReviewAction, changes?: Changes, plan?: Plan) {
   s.custom = s.custom.filter((c) => c.symbol !== t.symbol)
-  if (status === 'remove') {
-    if (t.source === 'preset') throw Error('预置标的不可移除')
+  if (status === 'reset') {
     const preset = presets.find((p) => p.symbol === t.symbol)
-    if (preset) {
-      // Resetting assumptions must not implicitly promote a demoted preset.
-      if (t.review_status === 'draft') s.custom.push({ ...preset, source: 'custom', review_status: 'draft' })
-    } else {
-      if (![...targets(s).values()].some((other) => other.ah_pair_code === t.quote_code))
-        delete s.quotes[t.quote_code]
-      delete s.watches?.[t.symbol]
-      s.removedSymbols = [...new Set([...(s.removedSymbols ?? []), t.symbol])]
-    }
+    if (!preset || !t.overrides_preset) throw Error('当前标的没有可重置的预置参数')
+    if (t.review_status === 'draft') s.custom.push({ ...preset, source: 'custom', review_status: 'draft' })
+  } else if (status === 'remove') {
+    s.removedSymbols = [...new Set([...(s.removedSymbols ?? []), t.symbol])]
+    delete s.watches?.[t.symbol]
+    // Retain a dated quote for manual preset re-entry or a remaining A/H pair.
+    if (
+      !presets.some((p) => p.symbol === t.symbol) &&
+      ![...targets(s).values()].some(
+        (other) => other.ah_pair_code === t.quote_code || other.quote_code === t.quote_code,
+      )
+    )
+      delete s.quotes[t.quote_code]
   } else {
     const q = s.quotes[t.quote_code]
     if (status === 'verified' && (!q || isHistorical(q))) throw Error('请先刷新行情，再转入终审')
@@ -312,6 +309,17 @@ function applyReview(
       verified_at: status === 'verified' ? now() : undefined,
     })
   }
+}
+
+export function restorePreset(raw: string, revision: number) {
+  const state = load()
+  const symbol = ticker(raw).symbol
+  const preset = presets.find((p) => p.symbol === symbol)
+  if (state.revision !== revision || !preset || !state.removedSymbols?.includes(symbol))
+    throw new Conflict('预置标的已变化，请刷新后重试')
+  const quote = state.quotes[preset.quote_code]
+  if (!quote) throw Error('缺少预置报价，请通过财报初估或分析报告重新带入')
+  return insert(state, preset, quote.via ? quote : { ...quote, historical: true })
 }
 
 export function changeScanList(symbols: string[], at: string, revision: number, restore: boolean) {
@@ -712,7 +720,7 @@ export async function syncAllReports(
       !existing.report_symbol
     if (firstReport || newerReport(existing, listing.valuationGeneratedAt)) {
       if (
-        presets.some((t) => t.symbol === existing.symbol) ||
+        presetBasis(existing) ||
         existing.lab ||
         existing.edited ||
         existing.review_status === 'verified' ||
