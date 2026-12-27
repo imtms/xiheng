@@ -32,7 +32,7 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
     <>
       <div className="between">
         <h2>三情景估值 · {v.currency}</h2>
-        <Gate v={v} />
+        <span className="badge">模型试算 · {v.draft_verdict || gateNames[v.gate_status]}</span>
       </div>
       <div className="scenario">
         {series.map((x, i) => (
@@ -183,7 +183,7 @@ export function Research({
       setActionMsg(
         r.created === false
           ? `${t.symbol} 已在析衡分析列表中`
-          : `${t.symbol} 已加入「报告与分析」待分析列表（需手动启动付费分析）`,
+          : `${t.symbol} 已加入「析衡 AI」待分析列表（需手动启动付费分析）`,
       )
     } catch (e) {
       setActionMsg(errorText(e))
@@ -273,7 +273,7 @@ export function Research({
               ? ' 已恢复预置'
               : ' 已移出研究池'
             : status === 'verified'
-              ? ' 已保存至终审阶梯'
+              ? ' 已保存至最终列表'
               : ' 已保存至候选研究'),
       )
     } catch (e) {
@@ -296,7 +296,7 @@ export function Research({
       close={dismiss}
     >
       <div id="steps" className="segments">
-        {['1 研究依据', '2 模型与参数', '3 试算与确认'].map((x, i) => (
+        {['1 证据与风险', '2 模型与参数', '3 情景试算'].map((x, i) => (
           <button key={i} aria-pressed={step === i} onClick={() => go(i)}>
             {x}
           </button>
@@ -309,6 +309,15 @@ export function Research({
       )}
       <div className="workbench">
         <section id="editor" ref={editor}>
+          <div className="callout workflow-note">
+            <b>{d.decision.label} · 已保存数据</b>
+            <p>{d.decision.reasons.join('；') || d.decision.hint}</p>
+            {d.decision.reviewNote && <p>{d.decision.reviewNote}</p>}
+            <small>
+              财报期末 {d.decision.period || '未知'} · 原始基准隐含 IRR {d.decision.source_bound}
+              {pct(d.decision.source_irr)} · 模拟价不参与判断
+            </small>
+          </div>
           {d.reportError && <p className="callout watch">{d.reportError}</p>}
           {d.report_updated && report && convertible(report.listing) && (
             <div className="callout watch between wrap">
@@ -677,10 +686,10 @@ export function Research({
         </button>
         <button
           className="primary"
-          disabled={busy || !!error || quote.historical}
+          disabled={busy || !!error || quote.historical || (!verified && !d.decision.ready)}
           onClick={() => persist('verified')}
         >
-          {verified ? '保存终审' : '转入终审'}
+          {verified ? '保存研究' : d.decision.ready ? '纳入最终列表' : '暂不可纳入'}
         </button>
       </footer>
     </Modal>

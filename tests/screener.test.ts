@@ -4,6 +4,7 @@ import { calibrate } from '../src/screener/calibration.js'
 import { fallbackMacro, symbolKey, ticker } from '../src/screener/model.js'
 import { evaluate } from '../src/screener/valuation.js'
 import { audit, initial, monitor, newerReport, presets, valuationDate } from '../src/screener/portfolio.js'
+import { today, entriesFor } from '../src/screener/watch.js'
 import { alerts } from '../src/screener/bark.js'
 import {
   cnQuickStage0,
@@ -50,16 +51,27 @@ test('validates precision and rejects unrelated fields', () => {
   ])
     assert.throws(() => calibrate(t, change))
 })
+function confirmP0(s: ReturnType<typeof initial>, t: ReturnType<typeof preset>) {
+  const entries = entriesFor(t)
+  for (const e of entries) {
+    e.history[0] = { ...e.history[0], checked: today(), date: today(), hit: false, source: 'AI' }
+  }
+  s.watches ??= {}
+  s.watches[t.symbol] = { entries, ideas: [] }
+  if (t.model_type === 'fcff_dcf') s.custom.push({ ...t, bridge: { ...t.bridge, bs_date: today() } })
+}
 test('draft overrides are excluded from exposure, sentinels, and deduplicated Bark alerts', () => {
   const s = initial(),
     t = preset('LII')
   s.quotes[t.quote_code] = { price: 100, change_pct: 0 }
+  assert.equal(monitor(s).ranked[0].decision.actionable, false)
+  confirmP0(s, t)
   const previous = { gates: {}, sentinels: {}, ah_winners: {} }
   const report = monitor(s)
   const first = alerts(report, false, previous)
   assert.ok(first.alerts.length)
   assert.equal(alerts(report, false, first.next).alerts.length, 0)
-  s.custom.push({ ...t, review_status: 'draft' })
+  s.custom = [{ ...t, review_status: 'draft' }]
   const draft = monitor(s)
   assert.equal(draft.draft_ranked.length, 1)
   assert.equal(draft.factor_audit.actionable_count, 0)
@@ -411,6 +423,7 @@ test('P2 & P3: Reverse-DCF implied 10Y growth, OE anchor consistency, Morningsta
   for (const sym of ['LII', 'AOS', 'POOL', 'SSD']) {
     const p = preset(sym)
     s.quotes[p.quote_code] = { price: 50, change_pct: 0 }
+    confirmP0(s, p)
   }
   const rep = monitor(s)
   const aud = audit(rep.ranked)

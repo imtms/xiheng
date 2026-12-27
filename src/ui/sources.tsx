@@ -24,6 +24,7 @@ import {
 
 import type { Monitor } from '../screener/portfolio.js'
 export type Actions = {
+  launch: (s: string) => void
   queue: { known: Set<string>; add: typeof queueAnalysis }
   compare: Open
   revision?: number
@@ -35,7 +36,7 @@ export type Actions = {
   onMonitor?: (next: Monitor, msg: string) => void
 }
 type Job = { running: boolean; done: number; total: number; error: string }
-export function Scanner({ queue, existing, open, add, busy, onMonitor, compare, revision }: Actions) {
+export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, compare, revision }: Actions) {
   const [dismissed, setDismissed] = useState(false)
   const [hidden, setHidden] = useState(0)
   const [extended, setExtended] = useState(false)
@@ -111,13 +112,6 @@ export function Scanner({ queue, existing, open, add, busy, onMonitor, compare, 
       )
     } catch (e) {
       setRatingMsg(errorText(e))
-    }
-  }
-  async function sendToAdmin(sym: string) {
-    try {
-      setQueueMsg(await queue.add([{ symbol: sym }]))
-    } catch (e) {
-      setQueueMsg(errorText(e))
     }
   }
   useEffect(() => {
@@ -199,7 +193,7 @@ export function Scanner({ queue, existing, open, add, busy, onMonitor, compare, 
           </p>
         )}
         <small>
-          数据源为 SEC（含 20-F IFRS）与东方财富（A 股两阶段剪枝 + 24h 缓存）。扫描结果不自动加入研究。
+          可选发现渠道 · SEC 与东方财富。选中标的可送析衡 AI，也可先保存初估。扫描结果不直接进入最终列表。
         </small>
         <details>
           <summary>导入外部评级 CSV</summary>
@@ -246,7 +240,7 @@ export function Scanner({ queue, existing, open, add, busy, onMonitor, compare, 
                 disabled={busy || job?.running || revision == null}
                 onClick={batchImport}
               >
-                一键导入前 5 只低估候选
+                前 5 只仅做初估
               </button>
             )}
           </div>
@@ -375,22 +369,16 @@ export function Scanner({ queue, existing, open, add, busy, onMonitor, compare, 
                     </button>
                   ) : r.passed && !r.valuation_error ? (
                     <button disabled={busy} onClick={() => add(r.symbol, 'scan')}>
-                      加入候选
+                      仅做初估
                     </button>
                   ) : (
                     '—'
                   )}
-                  {!dismissed &&
-                    r.passed &&
-                    (queue.known.has(symbolKey(r.symbol)) ? (
-                      <a href="#library" className="link">
-                        已在报告与分析
-                      </a>
-                    ) : (
-                      <button className="link" disabled={busy} onClick={() => sendToAdmin(r.symbol)}>
-                        加入待分析
-                      </button>
-                    ))}
+                  {!dismissed && (
+                    <button className="primary" disabled={busy} onClick={() => launch(r.symbol)}>
+                      {queue.known.has(symbolKey(r.symbol)) ? '分析选项' : '发起分析'}
+                    </button>
+                  )}
                 </div>
               ),
             ],
@@ -442,7 +430,7 @@ export function Library({
   const known = (r: RecordRow) => existing.has(symbolKey(r.symbol))
   const research = (r: RecordRow) =>
     verified.has(symbolKey(r.symbol))
-      ? '终审'
+      ? '最终列表'
       : known(r)
         ? '候选'
         : removed.has(symbolKey(r.symbol))
@@ -511,9 +499,18 @@ export function Library({
       scope={a.version}
       rows={rows}
       open={compare}
-      defaultFilter={location.hash === '#due' ? '到期复核' : location.hash === '#reports' ? '已有报告' : ''}
+      defaultFilter={
+        location.hash === '#waiting'
+          ? '等待分析'
+          : location.hash === '#due'
+            ? '到期复核'
+            : location.hash === '#reports'
+              ? '已有报告'
+              : ''
+      }
       title={
         <div className="padded">
+          <h2>分析任务与报告发布</h2>
           <div className="between wrap">
             <form
               className="inline"
@@ -563,7 +560,7 @@ export function Library({
           </div>
           <p className="muted">
             {reports.length} 份报告 · {rows.filter(due).length} 份到期复核 ·
-            估值按报告原日展示，推送只影响公开报告。私人候选与终审独立管理。
+            新分析完成后自动接收可转换的估值，报告仍按原日展示。推送仅影响公开报告。
           </p>
           {!!a.pendingDeletions.length && <p className="negative">待下架 {a.pendingDeletions.join('、')}</p>}
           {notice && (
@@ -612,6 +609,9 @@ export function Library({
             <>
               <Stock item={r} open={compare} />
               <small>私人研究 · {research(r)}</small>
+              {r.report && !known(r) && !eligible(r) && (
+                <small className="company">报告仅查阅 · 无可转换估值</small>
+              )}
             </>
           ),
           (r) => r.symbol,

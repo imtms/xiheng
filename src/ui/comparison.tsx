@@ -1,7 +1,18 @@
 import { gateNames } from '../screener/valuation.js'
 import type { Sources } from '../screener/service.js'
 import { modelNames, symbolKey } from '../screener/model.js'
-import { Modal, Preview, date, priceDay, num, pct, convertible, type Add, type Col, type Open } from './common.js'
+import {
+  Modal,
+  Preview,
+  date,
+  priceDay,
+  num,
+  pct,
+  convertible,
+  type Add,
+  type Col,
+  type Open,
+} from './common.js'
 
 type Figures = {
   price?: number | null
@@ -179,7 +190,8 @@ export function Comparison({ data }: { data: Sources }) {
         </details>
       )}
       <p className="muted">
-        安全边际统一按 1 − 股价 / 基准估值。加权估值使用各自的情景概率。隐含 IRR 是基准现金流反推的折现率。行情与扫描的价格日期为采集日。
+        安全边际统一按 1 − 股价 / 基准估值。加权估值使用各自的情景概率。隐含 IRR
+        是基准现金流反推的折现率。行情与扫描的价格日期为采集日。
       </p>
       {dates.size > 1 && <p className="callout watch">估值日期不同。对照时请同时核对股价、财报期和假设。</p>}
       {a && (
@@ -225,7 +237,8 @@ export function Comparison({ data }: { data: Sources }) {
       )}
       {work && (
         <p>
-          工作台 · {work.draft_verdict || gateNames[work.gate_status]} · {work.edited ? '人工保存 · ' : ''}
+          工作台模型试算 · {work.draft_verdict || gateNames[work.gate_status]} ·{' '}
+          {work.edited ? '人工保存 · ' : ''}
           {work.evidence_tier === 'audited_preset'
             ? '预置研究'
             : work.evidence_tier === 'xiheng_report'

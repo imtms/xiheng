@@ -7,6 +7,7 @@ import {
   reviewBatch,
   Conflict,
   detail,
+  decisionInputs,
   importExternalRatings,
   insert,
   latestScan,
@@ -140,15 +141,15 @@ router.post('/watchlist/add-batch', (req, res) => {
     .parse(req.body || {})
   res.status(201).json(addBatchFromScan(p))
 })
-router.post('/watchlist/batch', (req, res) => {
+router.post('/watchlist/batch', async (req, res) => {
   const p = z
     .strictObject({ symbols, revision, from: stage, status: z.enum(['draft', 'verified', 'remove']) })
     .parse(req.body)
-  res.json(reviewBatch(p.symbols, p.revision, p.from, p.status))
+  res.json(reviewBatch(p.symbols, p.revision, p.from, p.status, await decisionInputs()))
 })
-router.post('/watchlist/update', (req, res) => {
+router.post('/watchlist/update', async (req, res) => {
   const p = z.strictObject({ symbol, revision, changes, plan, status: stage }).parse(req.body)
-  res.json(update(p.symbol, p.revision, p.changes, p.status, p.plan))
+  res.json(update(p.symbol, p.revision, p.changes, p.status, p.plan, await decisionInputs()))
 })
 router.post('/watchlist/remove', (req, res) => {
   const p = z.strictObject({ symbol, revision }).parse(req.body)

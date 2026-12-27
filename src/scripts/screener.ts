@@ -65,7 +65,7 @@ switch (command) {
         '|---|---|---:|---:|---:|---:|---:|---:|---|',
         ...rows.map(
           (r) =>
-            `|${r.symbol}|${r.name}|${r.currency} ${r.price}${r.historical ? ' (历史)' : ''}|${r.base_val}|${r.mos_pct}%|${r.irr_bound}${r.strict_perp_irr_pct}%|${r.implied_10y_rev_cagr_pct != null ? r.implied_rev_bound + r.implied_10y_rev_cagr_pct + '%' : '—'}|${r.fixed_mult_irr_pct}%|${r.draft_verdict || gateNames[r.gate_status]}|`,
+            `|${r.symbol}|${r.name}|${r.currency} ${r.price}${r.historical ? ' (历史)' : ''}|${r.base_val}|${r.mos_pct}%|${r.irr_bound}${r.strict_perp_irr_pct}%|${r.implied_10y_rev_cagr_pct != null ? r.implied_rev_bound + r.implied_10y_rev_cagr_pct + '%' : '—'}|${r.fixed_mult_irr_pct}%|${r.decision.label+' · '+r.decision.hint}|`,
         ),
         ...m.factor_audit.warnings,
         ...m.sentinels.filter((s) => s.breached).map((s) => s.symbol + ' ' + s.metric + ' · ' + s.action),
@@ -149,9 +149,7 @@ switch (command) {
       .filter((t) => t.hasAnalysis && t.nextReviewAt && isReviewDue(t.nextReviewAt))
       .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
     const watchActions = m.observations.filter((s) => ['已触发', '待核实', '已到期'].includes(s.status))
-    const buyZone = m.ranked.filter(
-      (r) => !r.historical && (r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER'),
-    )
+    const buyZone = m.ranked.filter(r=>r.decision.actionable)
     const topScan = (scanData?.passed || []).filter((r) => r.draft_verdict === '初估值得精算').slice(0, 8)
     output(
       'daily',
@@ -170,7 +168,7 @@ switch (command) {
         `终审触发买点（Gate 1/2）：${buyZone.length} 只`,
         ...buyZone.map(
           (r) =>
-            `- ${r.symbol} ${r.name} · ${gateNames[r.gate_status]} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}%`,
+            `- ${r.symbol} ${r.name} · ${gateNames[r.decision.gate]} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}%`,
         ),
         `扫描低估发现（初估值得精算）：${topScan.length} 只`,
         ...topScan.map(

@@ -6,6 +6,7 @@ import { analysisModel, analysisReasoningEffort } from './lib/analysis-config.js
 import { adminPage } from './lib/admin-page.js'
 import { isValidSymbol, normalizeSymbol } from './lib/symbol.js'
 import adminRoutes from './routes/admin.js'
+import { startIntake } from './screener/intake.js'
 import { refreshDueWatches } from './screener/service.js'
 import screenerRoutes from './routes/screener.js'
 import { frontendRepoPath, readManifest } from './services/repository.js'
@@ -74,6 +75,7 @@ app.use(errorHandler)
 await access(frontendIndexPath)
 await initializeTasks()
 await recoverInterruptedTasks()
+const stopIntake = await startIntake()
 
 const server = app.listen(port, host, () => {
   console.log(`析衡研究后台：http://${host}:${port}`)
@@ -93,6 +95,7 @@ async function pollObservations() {
 let watchTimer = setTimeout(pollObservations, 60000)
 watchTimer.unref()
 const shutdown = () => {
+  stopIntake()
   clearTimeout(watchTimer)
   server.close()
 }

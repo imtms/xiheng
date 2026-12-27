@@ -1,3 +1,4 @@
+import { decide, type Evidence } from './workflow.js'
 import { sentinels, watchSchema } from './watch.js'
 import { z } from 'zod'
 import cn from './config/watchlist/cn_core.json' with { type: 'json' }
@@ -134,12 +135,12 @@ export function audit(items: Evaluation[]) {
 const order = Object.keys(gateNames)
 export type MonitorOptions = {
   ratings?: Record<string, ExternalRating>
-  manifestDates?: Record<string, string>
+  evidence?: Map<string, Evidence>
 }
-// Scan snapshots expire even when the application stays open or no refresh succeeds.
+// Market and scan snapshots expire even when the application stays open or no refresh succeeds.
 export function isHistorical(q: Quote, time = Date.now()) {
   if (q.historical || q.via === 'report') return true
-  if (q.via !== 'scan') return false
+  if (q.via !== 'scan' && q.via !== 'market') return false
   if (!q.as_of) return true
   const at = q.as_of.replace(' ', 'T')
   const age = time - Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(at) ? at : at + '+08:00')
@@ -162,13 +163,36 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
     if (!q) return []
     const rating = opts?.ratings?.[t.symbol] || t.external_rating
     const targetWithRating = rating ? { ...t, external_rating: rating } : t
-    const latest = opts?.manifestDates?.[t.symbol]
+    const evidence = opts?.evidence?.get(t.symbol)
+    const latest = evidence?.version
     const latestReportDate = latest?.slice(0, 10)
     const report_updated = newerReport(t, latest)
+    const date = valuationDate(t, q, state.generated_at)
+    const current = evaluate(targetWithRating, q.price, state.macro, date)
+    const preset = presets.find((p) => p.symbol === t.symbol)
+    const source = preset ?? evidence?.native
+    let original: Evaluation | undefined
+    if (source)
+      try {
+        original = evaluate(source, q.price, state.macro, date)
+      } catch {
+        /* fail closed on incomplete evidence */
+      }
+    const decision = decide({
+      target: t,
+      preset,
+      evidence,
+      current,
+      original,
+      historical: isHistorical(q),
+      updated: report_updated,
+      signals: sentinels(t, state.watches?.[t.symbol]),
+    })
     return [
       {
-        ...evaluate(targetWithRating, q.price, state.macro, valuationDate(t, q, state.generated_at)),
-        preset: presets.some((p) => p.symbol === t.symbol),
+        ...current,
+        decision,
+        preset: !!preset,
         price_date: q.as_of || (!q.historical ? state.generated_at : undefined),
         quote_source: q.via,
         change_pct: q.change_pct,
@@ -183,6 +207,9 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
       .filter((x) => x.review_status === stage)
       .sort(
         (a, b) =>
+          (stage === 'draft'
+            ? Number(b.decision.ready) - Number(a.decision.ready)
+            : order.indexOf(a.decision.gate) - order.indexOf(b.decision.gate)) ||
           order.indexOf(a.gate_status) - order.indexOf(b.gate_status) ||
           b.excess_irr_over_wacc_pct - a.excess_irr_over_wacc_pct ||
           b.fixed_mult_irr_pct - a.fixed_mult_irr_pct,
@@ -202,9 +229,11 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
   })
   return {
     ranked,
-    versions_checked: opts?.manifestDates !== undefined,
+    versions_checked: opts?.evidence !== undefined,
     draft_ranked: rank('draft'),
-    factor_audit: audit(ranked.filter((r) => !r.historical)),
+    factor_audit: audit(
+      ranked.filter((r) => r.decision.actionable).map((r) => ({ ...r, gate_status: r.decision.gate })),
+    ),
     removedSymbols: state.removedSymbols ?? [],
     researchSymbols: members.map((t) => t.symbol),
     sentinels: observations.filter((s) => s.status !== '已暂停'),

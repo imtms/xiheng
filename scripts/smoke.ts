@@ -159,8 +159,8 @@ try {
           currency: 'USD',
           accounting_standard: 'US-GAAP',
           price: 100,
-          report_end: '2026-09-30',
-          bs_date: '2026-09-30',
+          report_end: freshAt.slice(0,10),
+          bs_date: freshAt.slice(0,10),
           mkt_cap_b: 15,
           ev_b: 13.5,
           rev_b: 5.5,
@@ -307,7 +307,18 @@ try {
   const promoteBatch = { revision: reintroduced.revision, symbols: ['DECK', 'LII'], from: 'draft', status: 'verified' }
   assert.equal((await post('watchlist/batch', promoteBatch)).status, 409)
   assert.equal((await screener('monitor')).revision, reintroduced.revision)
+  assert.equal((await post('watchlist/batch',{...promoteBatch,symbols:['DECK']})).status,409)
+  assert.equal((await post('watchlist/update',{symbol:'DECK',revision:reintroduced.revision,status:'verified',changes:{ai_wall:'L0'}})).status,409)
+  assert.equal((await screener('monitor')).revision,reintroduced.revision)
+  // A sourced report permits tracking an existing model, but cannot manufacture a price signal.
+  const deckReport = {...quote,company:{...quote.company,symbol:'DECK'},research:['business','moat','financials','risk'].map(id=>({id,rating:'positive',sourceUrls:['https://example.org/facts']}))}
+  await writeFile(path.join(frontend,'public/data/targets/DECK.json'),JSON.stringify(deckReport))
+  const index=JSON.parse(initialManifest)
+  index.targets.push({...index.targets[0],symbol:'DECK'})
+  await writeFile(path.join(frontend,'public/data/index.json'),JSON.stringify(index))
   const promoted = await (await post('watchlist/batch', { ...promoteBatch, symbols: ['DECK'] })).json()
+  await writeFile(path.join(frontend,'public/data/index.json'),initialManifest)
+  await rm(path.join(frontend,'public/data/targets/DECK.json'))
   assert.ok(promoted.watchTargets.some((t: { symbol: string }) => t.symbol === 'DECK'))
   const pausedItems = ['LII','CB'].map(symbol => ({symbol, ids: [promoted.observations.find((o: {symbol:string})=>o.symbol===symbol).sentinel_id]}))
   const group = {revision:promoted.revision,action:'pause',items:pausedItems}

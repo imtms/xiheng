@@ -7,9 +7,12 @@ import {
   clamp,
   round,
   symbolKey,
+  type Target,
   type FCFF,
   type Sentinel,
 } from './model.js'
+import type { Evidence } from './workflow.js'
+import { createMigrationReviewSchedule, isReviewDue } from '../lib/review.js'
 import { classify } from './analysis.js'
 
 interface Report {
@@ -30,7 +33,14 @@ interface Report {
     holdingYears?: number
   }
   thesis?: { oneLine?: string }
-  research?: { id: string; title: string; conclusion: string; risk: string; sourceUrls: string[] }[]
+  research?: {
+    id: string
+    rating?: string
+    title: string
+    conclusion: string
+    risk: string
+    sourceUrls: string[]
+  }[]
   kpis?: {
     id: string
     priority: string
@@ -75,7 +85,48 @@ function summarize(listing: Listing, report: Report) {
 }
 export type ReportListing = ReturnType<typeof summarize>
 // Read the listing's figures from the same file as the preview, including legacy manifests.
-export async function reportCatalog(only?: Set<string>) {
+function evidenceFor(listing: ReportListing, report: Report): Evidence {
+  const names: Record<string, string> = {
+    business: '商业模式',
+    moat: '护城河',
+    financials: '财务',
+    risk: '反方论证',
+  }
+  const negative: string[] = [],
+    uncertain: string[] = [],
+    missing: string[] = []
+  for (const [key, label] of Object.entries(names)) {
+    const part = report.research?.find((x) => x.id === key)
+    if (
+      !part?.rating ||
+      !['positive', 'negative', 'uncertain'].includes(part.rating) ||
+      !part.sourceUrls?.some((url) => URL.canParse(url) && /^https?:\/\//.test(url))
+    )
+      missing.push(label)
+    if (part?.rating === 'negative') negative.push(label)
+    if (part?.rating === 'uncertain') uncertain.push(label)
+  }
+  let native: Target | undefined
+  try {
+    native = fromReport(report)
+  } catch {
+    /* Some sectors have no convertible FCFF. */
+  }
+  return {
+    version: listing.valuationGeneratedAt,
+    status: listing.status,
+    financialDate: listing.financialDate ?? undefined,
+    due: isReviewDue(
+      listing.nextReviewAt ?? createMigrationReviewSchedule(listing.valuationGeneratedAt).nextReviewAt,
+    ),
+    negative,
+    uncertain,
+    missing,
+    native,
+  }
+}
+
+export async function reportCatalog(only?: Set<string>, evidence?: Map<string, Evidence>) {
   const manifest = await readManifest()
   const seen = new Set<string>()
   const items = [...manifest.targets]
@@ -91,7 +142,9 @@ export async function reportCatalog(only?: Set<string>) {
       try {
         const report = await readAnalysis<Report>(listing.symbol)
         if (symbolKey(report.company.symbol) !== symbolKey(listing.symbol)) throw Error('报告标的不一致')
-        return summarize(listing, report)
+        const row = summarize(listing, report)
+        if (evidence) evidence.set(row.key, evidenceFor(row, report))
+        return row
       } catch {
         return {
           ...summarize(listing, {

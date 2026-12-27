@@ -2081,3 +2081,33 @@ a.citation {
   td[data-label='观察条件'] { grid-column:1/-1 }
   #library-table .pick-cell .stock { display:block; white-space:normal; overflow-wrap:anywhere }
 }
+
+.flow-card { padding:var(--block) }
+.flow-heading {display:flex;align-items:baseline;gap:var(--l);flex-wrap:wrap;margin-bottom:var(--pad)}
+.flow-path {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--l)}
+.flow-path :is(a,button) {
+  display:grid;gap:var(--s);justify-content:start;align-content:center;text-align:left;
+  border:1px solid var(--rule); border-radius:var(--r);background:var(--soft);
+  padding:var(--l) var(--pad);white-space:normal;color:var(--ink);
+}
+.flow-path a:first-child {border:1px dashed var(--edge)}
+.flow-path button,.flow-path :is(a,button):hover {border-color:var(--green);color:var(--green);background:var(--wash)}
+.flow-path button small {color:inherit}
+.decision-cell {font-size:var(--xs);max-width:200px;min-width:130px;text-align:left;white-space:normal}
+.decision-cell small {display:block;margin-top:4px}
+.workflow-note {color:var(--ink);background:var(--soft);margin-bottom:var(--l)}
+.workflow-note p {margin:4px 0}
+#start-ai {max-width:480px}
+#start-ai section {padding:var(--block)}
+#start-ai input {width:100%;margin-top:var(--s)}
+@media(max-width:1050px) {
+  .flow-path {gap:var(--s)}
+  .flow-path :is(a,button) {padding:var(--m)}
+}
+@media(max-width:800px){
+  .flow-heading {gap:4px}
+  .flow-path {grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--m)}
+  .flow-path a:last-child {grid-column:1/-1}
+  td[data-label='研究进度'],td[data-label='跟踪状态'] {grid-column:1/-1}
+  .decision-cell {max-width:none;text-align:right}
+}

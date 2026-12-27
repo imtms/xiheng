@@ -116,7 +116,7 @@ export const queueAnalysis = async (rows: Item[]) => {
   const { created } = await api<{ created: number }>('admin/targets/batch', {
     symbols: rows.map((r) => r.symbol),
   })
-  return '已加入待分析 ' + created + ' 只，已存在 ' + (rows.length - created) + ' 只。请到报告与分析手动启动。'
+  return '已加入待分析 ' + created + ' 只，已存在 ' + (rows.length - created) + ' 只。请在析衡 AI 手动启动。'
 }
 export function Table<T extends Item>({
   rows,

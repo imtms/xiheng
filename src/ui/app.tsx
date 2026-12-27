@@ -26,6 +26,7 @@ import {
   queueAnalysis,
   errorText,
   Modal,
+  Preview,
   num,
   pct,
   type Add,
@@ -41,16 +42,21 @@ import { Research } from './research.js'
 import './styles.css'
 
 const nav = [
-  ['home', '研究总览', LayoutDashboard],
-  ['library', '报告与分析', BookOpen],
+  ['home', '研究工作台', LayoutDashboard],
   ['scan', '市场扫描', ScanSearch],
+  ['library', '析衡 AI', BookOpen],
   ['draft', '候选研究', ClipboardList],
-  ['verified', '终审阶梯', Layers],
+  ['verified', '最终列表', Layers],
   ['risk', '观察与证伪', ShieldCheck],
 ] as const
 const current = (route: string) => {
   const hash = route.slice(1)
   const aliases: Record<string, string> = {
+    ready: 'draft',
+    needsAI: 'draft',
+    paused: 'verified',
+    priced: 'verified',
+    waiting: 'library',
     admin: 'library',
     due: 'library',
     reports: 'library',
@@ -115,7 +121,7 @@ function App() {
     [reports, setReports] = useState<Listing[]>([])
   const [notice, setNotice] = useState(''),
     [busy, setBusy] = useState(''),
-    [dialog, setDialog] = useState<'add' | 'bark' | Detail | WatchView | Sources>(),
+    [dialog, setDialog] = useState<'ai' | 'add' | 'bark' | Detail | WatchView | Sources>(),
     [symbol, setSymbol] = useState(''),
     [localError, setLocalError] = useState('')
   const autoRefreshed = useRef(false)
@@ -169,11 +175,11 @@ function App() {
     return () => window.removeEventListener('hashchange', hash)
   }, [])
   useEffect(() => {
-    if (view !== 'risk' && view !== 'home') return
+    if (view === 'draft' || view === 'verified' || view === 'library') load()
     const update = () => {
       if (document.visibilityState === 'visible' && !dialog) load()
     }
-    const timer = setInterval(update, 60000)
+    const timer = setInterval(update, view === 'library' || view === 'draft' ? 20000 : 60000)
     document.addEventListener('visibilitychange', update)
     return () => {
       clearInterval(timer)
@@ -211,7 +217,7 @@ function App() {
     try {
       await fn()
     } catch (e) {
-      if (dialog === 'add') setLocalError(errorText(e))
+      if (dialog === 'add' || dialog === 'ai') setLocalError(errorText(e))
       else setNotice(errorText(e))
     } finally {
       setBusy('')
@@ -240,7 +246,14 @@ function App() {
       return msg
     },
   }
+  const launch = (s = '') => {
+    setSymbol(s)
+    setLocalError('')
+    setDialog('ai')
+  }
+  const task = admin.targets.find((t) => symbolKey(t.symbol) === symbolKey(symbol))
   const props = {
+    launch,
     queue,
     compare,
     existing,
@@ -290,6 +303,7 @@ function App() {
             <a key={id} id={'tab-' + id} aria-current={view === id ? 'page' : undefined} href={'#' + id}>
               <Icon />
               {name}
+              {id === 'scan' && <b>可选</b>}
               {counts[id] > 0 && (
                 <b>
                   {id === 'risk' ? '触发 ' : ''}
@@ -335,17 +349,9 @@ function App() {
               <RefreshCw />
               <span>刷新行情</span>
             </button>
-            <button
-              className="primary"
-              disabled={!!busy}
-              onClick={() => {
-                setSymbol('')
-                setLocalError('')
-                setDialog('add')
-              }}
-            >
+            <button className="primary" disabled={!!busy} onClick={() => launch()}>
               <Plus />
-              添加候选
+              发起分析
             </button>
           </div>
         </header>
@@ -383,6 +389,7 @@ function App() {
             </div>
           ) : view === 'home' ? (
             <Home
+              launch={launch}
               data={data}
               open={open}
               watch={watch}
@@ -395,6 +402,13 @@ function App() {
             <Risk key={hashRoute} data={data} open={open} watch={watch} onMonitor={props.onMonitor} />
           ) : (
             <Ladder
+              key={hashRoute}
+              launch={launch}
+              addManual={() => {
+                setSymbol('')
+                setLocalError('')
+                setDialog('add')
+              }}
               queue={queue}
               rows={view === 'draft' ? data.draft_ranked : data.ranked}
               draft={view === 'draft'}
@@ -411,6 +425,98 @@ function App() {
         <CompareDialog data={dialog} close={close} {...props} />
       ) : dialog === 'bark' ? (
         <Notifications close={close} />
+      ) : dialog === 'ai' ? (
+        <Modal
+          id="start-ai"
+          title="发起析衡 AI 分析"
+          close={() => {
+            if (!busy) close()
+          }}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!symbol || task?.status === 'analyzing' || busy) return
+              if (
+                !confirm(
+                  '确认使用付费模型' +
+                    (task?.hasAnalysis ? '重新分析 ' : '分析 ') +
+                    symbol +
+                    '？结果写入本地报告，不会自动发布。',
+                )
+              )
+                return
+              action('提交分析中…', async () => {
+                await api('admin/targets/' + encodeURIComponent(symbol) + '/analyze', {})
+                close()
+                if (location.hash !== '#library') {
+                  history.pushState(null, '', '#library')
+                  setHashRoute('#library')
+                  window.scrollTo(0, 0)
+                }
+                setNotice(symbol + ' 已进入析衡 AI 队列，分析完成后将自动接收可用估值。')
+                await reload().catch(() => setNotice('任务已提交，请刷新查看分析列表'))
+              })
+            }}
+          >
+            <section>
+              <label>
+                证券代码
+                <input
+                  autoFocus
+                  required
+                  disabled={!!busy}
+                  maxLength={24}
+                  placeholder="AAPL、600519.SH 或 0700.HK"
+                  value={symbol}
+                  onChange={(e) => {
+                    setSymbol(e.target.value.trim().toUpperCase())
+                    setLocalError('')
+                  }}
+                />
+              </label>
+              <p>
+                {task?.status === 'analyzing'
+                  ? '正在分析，请等待完成。'
+                  : task?.hasAnalysis
+                    ? '已有报告，可直接查阅。重析将替换本地报告。'
+                    : '无需扫描。确认后启动付费分析，完成后可转换的估值自动进入候选。'}
+              </p>
+              <small>已移出、已调整或已在最终列表的研究会保留。线上发布仍需单独操作。</small>
+              {(localError || busy) && (
+                <p role="alert" className="negative">
+                  {busy || localError}
+                </p>
+              )}
+            </section>
+            <footer>
+              {task?.hasAnalysis && <Preview symbol={task.symbol} />}
+              {found && (
+                <button type="button" disabled={!!busy} onClick={() => open(symbol)}>
+                  打开研究
+                </button>
+              )}
+              {!task && (
+                <button
+                  type="button"
+                  disabled={!!busy || !symbol}
+                  onClick={() =>
+                    action('加入队列…', async () => {
+                      await queue.add([{ symbol }])
+                      close()
+                      location.hash = 'waiting'
+                    })
+                  }
+                >
+                  仅加入待分析
+                </button>
+              )}
+              <button className="primary" disabled={!!busy || !symbol || task?.status === 'analyzing'}>
+                {task?.hasAnalysis ? '付费重析' : '启动付费分析'}
+              </button>
+            </footer>
+          </form>
+        </Modal>
       ) : dialog === 'add' ? (
         <Modal
           id="add-dialog"
@@ -447,7 +553,7 @@ function App() {
                     ? matching.name + ' · 可从析衡严格 DCF 带入历史假设。'
                     : '输入美股、A 股或港股代码获取公开财报（美股支持 US-GAAP 与 20-F IFRS，港股支持东方财富财报或析衡严格 DCF）。'}
               </p>
-              <small>新标的先进入私人候选池，不调用付费模型。需要生成报告请在「报告与分析」加入待分析。</small>
+              <small>新标的先进入私人候选池，不调用付费模型。初估需补充析衡 AI 证据后才能进入最终列表。</small>
               {(localError || busy) && (
                 <p className="negative" role="status">
                   {busy || localError}

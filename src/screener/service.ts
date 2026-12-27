@@ -1,3 +1,4 @@
+import type { Evidence } from './workflow.js'
 import { mkdirSync, rmdirSync, statSync } from 'node:fs'
 import {
   now,
@@ -121,6 +122,14 @@ export function commit(state: State, expected: number, opts?: MonitorOptions, ac
     const next = stateSchema.parse({ ...state, revision: expected + 1 })
     checkTransition(current, next, action)
     const report = monitor(next, undefined, opts ?? { ratings: loadExternalRatings() })
+    if (action && action !== 'initial-import' && action.status === 'verified') {
+      const prior = targets(current)
+      for (const symbol of action.symbols) {
+        if (prior.get(symbol)?.review_status === 'verified') continue
+        const row = report.ranked.find((r) => r.symbol === symbol)
+        if (!row?.decision.ready) throw new Conflict(symbol + ' · ' + (row?.decision.hint ?? '请刷新行情'))
+      }
+    }
     save('portfolio.json', next)
     return report
   } finally {
@@ -137,21 +146,20 @@ export function find(state: State, symbol: string) {
   return target
 }
 
-export async function manifestDateMap(state = load()) {
+export async function decisionInputs(state = load()) {
+  const inputs = new Map<string, Evidence>()
   try {
-    const linked = new Set([...targets(state).values()].filter((t) => t.report_symbol).map((t) => t.symbol))
-    if (!linked.size) return {}
-    const manifest = await reportCatalog(linked)
-    return Object.fromEntries(manifest.targets.map((t) => [t.key, t.valuationGeneratedAt]))
+    await reportCatalog(new Set(targets(state).keys()), inputs)
   } catch {
-    return {}
+    inputs.clear()
+    console.warn('暂时无法读取析衡报告，依赖报告的研究按缺少证据处理')
   }
+  return inputs
 }
 
 export async function monitorWithContext(markets?: string[]) {
   const state = load()
-  const [ratings, manifestDates] = [loadExternalRatings(), await manifestDateMap(state)]
-  return monitor(state, markets, { ratings, manifestDates })
+  return monitor(state, markets, { ratings: loadExternalRatings(), evidence: await decisionInputs(state) })
 }
 
 export async function sources(raw: string, state = load()) {
@@ -217,9 +225,9 @@ export async function detail(symbol: string) {
   const date = valuationDate(target, quote, state.generated_at)
   const linked = await sources(target.symbol, state)
   const report_updated = newerReport(target, linked.report?.listing.valuationGeneratedAt)
-  const ah = target.ah_pair_code
-    ? monitor(state).ah_arbitrage.find((a) => a.symbol === target.symbol)
-    : undefined
+  const view = monitor(state, undefined, { ratings, evidence: await decisionInputs(state) })
+  const ah = view.ah_arbitrage.find((a) => a.symbol === target.symbol)
+  const decision = [...view.ranked, ...view.draft_ranked].find((r) => r.symbol === target.symbol)!.decision
   return {
     target,
     quote: { ...quote, historical: isHistorical(quote) },
@@ -228,6 +236,7 @@ export async function detail(symbol: string) {
     revision: state.revision,
     sentinels: sentinels(target, state.watches?.[target.symbol]),
     ...linked,
+    decision,
     report_updated,
     ah,
   }
@@ -245,12 +254,13 @@ export function update(
   changes: Changes,
   status: Target['review_status'] | 'remove',
   plan?: Plan,
+  evidence?: Map<string, Evidence>,
 ) {
   const s = load()
   if (s.revision !== revision) throw new Conflict('工作台已更新，请重新打开标的')
   const t = find(s, symbol)
   applyReview(s, t, status, changes, plan)
-  return commit(s, revision, undefined, { symbols: [t.symbol], status })
+  return commit(s, revision, { ratings: loadExternalRatings(), evidence }, { symbols: [t.symbol], status })
 }
 
 export function reviewBatch(
@@ -258,6 +268,7 @@ export function reviewBatch(
   revision: number,
   from: Target['review_status'],
   status: Target['review_status'] | 'remove',
+  evidence?: Map<string, Evidence>,
 ) {
   const s = load()
   if (s.revision !== revision || from === status) throw new Conflict('研究阶段已变化，请刷新后重试')
@@ -270,7 +281,7 @@ export function reviewBatch(
       throw Error(symbol + ' 是预置标的，请单独恢复预置')
     applyReview(s, t, status)
   }
-  return commit(s, revision, undefined, { symbols, status })
+  return commit(s, revision, { ratings: loadExternalRatings(), evidence }, { symbols, status })
 }
 
 // A batch changes the stage only. Preserve the user's calibrated model exactly.
@@ -532,7 +543,7 @@ export async function refresh() {
     const q = fetched[t.quote_code]
     return q && t.review_status === 'verified' ? updatePriceSentinels(t, q.price) : t
   })
-  const manifestDates = await manifestDateMap(state)
+  const evidence = await decisionInputs(state)
   return commit(
     {
       ...state,
@@ -543,7 +554,7 @@ export async function refresh() {
       generated_at: now(),
     },
     state.revision,
-    { ratings: loadExternalRatings(), manifestDates },
+    { ratings: loadExternalRatings(), evidence },
   )
 }
 
@@ -641,18 +652,21 @@ export async function syncReport(rawSymbol: string, revision: number) {
   state.custom.push(existing.lab ? applyPlan(merged, {}, existing.lab.plan, state.macro) : merged)
   state.quotes[merged.quote_code] = quote
   if (merged.review_status === 'verified') invalidateWatch(state, merged.symbol, state.revision + 1)
-  const manifestDates = await manifestDateMap(state)
-  return commit(state, state.revision, { ratings: loadExternalRatings(), manifestDates })
+  const evidence = await decisionInputs(state)
+  return commit(state, state.revision, { ratings: loadExternalRatings(), evidence })
 }
 
 // Batch-sync all unimported convertible reports into drafts and refresh outdated unmodified report models.
-export async function syncAllReports(selection?: { symbols: string[]; revision: number }) {
+export async function syncAllReports(
+  selection?: { symbols: string[]; revision: number },
+  automatic?: Set<string>,
+) {
   const state = load()
   if (selection && selection.revision !== state.revision) throw new Conflict('研究已更新，请刷新')
   const selected = selection && new Set(selection.symbols.map(symbolKey))
   const existingMap = targets(state)
   const removed = new Set(state.removedSymbols)
-  const manifest = await reportCatalog(selected)
+  const manifest = await reportCatalog(selected ?? automatic)
   const ratings = loadExternalRatings()
   const imported: string[] = []
   const updated: string[] = []
@@ -696,13 +710,19 @@ export async function syncAllReports(selection?: { symbols: string[]; revision: 
       continue
     }
     // Only auto-update existing report-derived targets that have no manual Model Lab overrides.
-    if (newerReport(existing, listing.valuationGeneratedAt)) {
+    const firstReport =
+      !!automatic &&
+      existing.model_type === 'fcff_dcf' &&
+      existing.evidence_tier === 'auto_screen' &&
+      !existing.report_symbol
+    if (firstReport || newerReport(existing, listing.valuationGeneratedAt)) {
       if (
+        presets.some((t) => t.symbol === existing.symbol) ||
         existing.lab ||
         existing.edited ||
         existing.review_status === 'verified' ||
         existing.analyst_memo ||
-        !existing.report_generated_at
+        (!firstReport && !existing.report_generated_at)
       ) {
         skipped.push(sym)
         continue
@@ -764,8 +784,8 @@ export async function syncAllReports(selection?: { symbols: string[]; revision: 
     else imported.push(item.target.symbol)
   }
   if (selected) state.removedSymbols = state.removedSymbols?.filter((s) => !imported.includes(s))
-  const manifestDates = await manifestDateMap(state)
-  const report = commit(state, state.revision, { ratings, manifestDates })
+  const evidence = await decisionInputs(state)
+  const report = commit(state, state.revision, { ratings, evidence })
   return { imported, updated, skipped, monitor: report }
 }
 

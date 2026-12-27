@@ -56,7 +56,10 @@ export function alerts(
   if (cfg.notify_on_gate_upgrade) {
     for (const gate of ['GATE_2_ADD_CORE', 'GATE_1_STARTER']) {
       const lines = report.ranked
-        .filter((r) => !r.historical && r.gate_status === gate && (force || previous.gates[r.symbol] !== gate))
+        .filter(
+          (r) =>
+            r.decision.actionable && r.decision.gate === gate && (force || previous.gates[r.symbol] !== gate),
+        )
         .map(
           (r) =>
             `${r.symbol} ${r.name} · ${r.currency} ${r.price} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}% · 10Y IRR ${r.fixed_mult_irr_pct}%`,
@@ -64,13 +67,13 @@ export function alerts(
       if (lines.length)
         out.push(
           message(
-            (gate === 'GATE_2_ADD_CORE' ? 'Gate 2 重仓' : 'Gate 1 观察') + ' · ' + lines.length + ' 只',
+            (gate === 'GATE_2_ADD_CORE' ? 'Gate 2 价格达标' : 'Gate 1 价格达标') + ' · ' + lines.length + ' 只',
             lines.join('\n'),
             gate === 'GATE_2_ADD_CORE',
           ),
         )
     }
-    for (const r of report.ranked) if (!r.historical) next.gates[r.symbol] = r.gate_status
+    for (const r of report.ranked) if (!r.historical) next.gates[r.symbol] = r.decision.gate
   }
   if (cfg.notify_on_sentinel_breach) {
     const lines = report.sentinels
