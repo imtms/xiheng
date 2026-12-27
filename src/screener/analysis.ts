@@ -2,6 +2,13 @@ import { now, round, clamp, ticker, type Sentinel, type Macro, type Target } fro
 import { peak, type Snapshot } from './financials.js'
 
 const factors: Record<string, string> = {
+  technology: '全球科技硬件与企业软件资本开支',
+  healthcare: '全球医疗健康与刚性诊疗耗材',
+  industrial: '全球工业制造与基础设施替换',
+  consumer: '消费与互联网需求',
+  financial: '高利率周期与金融保险浮存金',
+  funds: '基金与多元资产',
+  other: '待核验',
   'information technology': '全球科技硬件与企业软件资本开支',
   financials: '高利率周期与金融保险浮存金',
   'health care': '全球医疗健康与刚性诊疗耗材',
@@ -130,7 +137,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       revenue_b: s.rev_b,
       equity_b: s.equity_b,
       goodwill_b: s.goodwill_b,
-      goodwill_to_equity_pct: s.goodwill_to_equity_pct,
+      goodwill_to_equity_pct: s.goodwill_to_equity_pct ?? null,
       ni_b: ni,
       diluted_shares_b: shares,
       cash_b: s.cash_b,

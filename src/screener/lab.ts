@@ -334,6 +334,7 @@ export function sensitivity(t: Target, price: number, macro: Macro, date?: strin
             if (driverValue / 100 < s.g1) return null
             s.rote1 = driverValue / 100
           } else {
+            delete perturbed.published
             const s = perturbed.scenarios.base,
               shift = driverValue / 100 - s.ebit_margins[0]
             s.ebit_margins = s.ebit_margins.map((x) => x + shift)

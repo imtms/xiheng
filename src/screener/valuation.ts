@@ -159,20 +159,32 @@ export const gateNames = {
 export type Gate = keyof typeof gateNames
 export function evaluate(t: Target, price: number, macro = fallbackMacro, date = now().slice(0, 10)) {
   if (!Number.isFinite(price) || price <= 0) throw Error('价格必须为正数')
-  const p = projection(t, price, date, macro.hkd_cny),
-    base = p.value()
+  const p = projection(t, price, date, macro.hkd_cny)
+  // Never reconstruct the original snapshot from rounded years and FX.
+  const published = t.model_type === 'fcff_dcf' && t.published?.date === date ? t.published : undefined
+  const samePrice = published?.price === price
+  const base = published?.base ?? p.value()
+  if (published) {
+    p.bear = published.bear
+    p.bull = published.bull
+  }
   const { gate1_starter: g1, gate2_add_core: g2 } = policy.two_gate_policy
   const low = p.g + 0.005
   // Legacy screen clips implied returns to the solver bounds. Expose clipping explicitly.
-  const solved = solveBisection(p.value, price, low, 0.35, false, 60, 0)
-  const rate = solved ?? (price > p.value(low) ? low : 0.35)
+  const high = t.model_type === 'fcff_dcf' && t.scenarios.base.report ? 0.45 : 0.35
+  const solved =
+    samePrice && published.irr != null
+      ? published.irr / 100
+      : solveBisection(p.value, price, low, high, false, 60, 0)
+  const rate = solved ?? (price > p.value(low) ? low : high)
   const irr = rate * 100,
     fixed = ((1 + p.growth) * (1 + p.yield) - 1) * 100,
     mos = base > 0 ? (1 - price / base) * 100 : -100
   const compound = t.business_type === 'compounder'
   const baseMinMos = compound ? g2.min_mos_pct_compounder : g2.min_mos_pct_non_compounder
   const minMos = t.ai_wall === 'L2' ? Math.max(baseMinMos, g2.min_mos_pct_l2 ?? 25) : baseMinMos
-  const first = g1.allowed_business_types.includes(t.business_type) && g1.allowed_ai_wall_levels.includes(t.ai_wall)
+  const first =
+    g1.allowed_business_types.includes(t.business_type) && g1.allowed_ai_wall_levels.includes(t.ai_wall)
   const secondValue =
     compound && t.ai_wall !== 'L2'
       ? irr >= g2.min_strict_perp_irr_pct || mos >= minMos
@@ -193,20 +205,30 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
   )
     gate = 'GATE_1_STARTER'
   const revImplied =
-    t.model_type === 'fcff_dcf' ? implied10yRevCagr(t, price, date) : { pct: null, bound: '' as const }
+    samePrice && published.growth != null
+      ? { pct: published.growth, bound: '' as const }
+      : t.model_type === 'fcff_dcf'
+        ? implied10yRevCagr(t, price, date)
+        : { pct: null, bound: '' as const }
   const anchorDate =
     t.model_type === 'fcff_dcf'
       ? t.bridge.bs_date
       : t.model_type === 'insurer_excess_return'
         ? t.bs_date
-        : t.report_date || String(t.forensic_summary?.report_end || '')
+        : String(t.forensic_summary?.report_end || t.report_date || '')
   const staleness_days =
     anchorDate && Number.isFinite(Date.parse(anchorDate)) && Number.isFinite(Date.parse(date))
       ? Math.max(0, Math.round((Date.parse(date) - Date.parse(anchorDate)) / 86400000))
       : null
   const evidence_tier =
     t.evidence_tier ||
-    (t.source === 'preset' ? 'audited_preset' : t.report_symbol ? 'xiheng_report' : 'auto_screen')
+    (t.source === 'preset'
+      ? 'audited_preset'
+      : t.report_symbol
+        ? 'xiheng_report'
+        : t.financial_source || t.forensic_summary
+          ? 'auto_screen'
+          : 'legacy')
   const probs =
     t.model_type === 'oe_anchor'
       ? (t.oe_params.probabilities ?? [25, 55, 20])
@@ -243,7 +265,11 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     bear_val: round(p.bear),
     base_val: round(base),
     bull_val: round(p.bull),
-    pw_val: round(p.bear * (probs[0] / 100) + base * (probs[1] / 100) + p.bull * (probs[2] / 100)),
+    valuation_date: date,
+    from_published: !!published,
+    pw_val:
+      published?.weighted ??
+      round(p.bear * (probs[0] / 100) + base * (probs[1] / 100) + p.bull * (probs[2] / 100)),
     probabilities: probs,
     mos_pct: round(mos),
     strict_perp_irr_pct: round(irr),

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { calibrate } from '../src/screener/calibration.js'
 import { fromReport } from '../src/screener/reports.js'
 import { evaluate } from '../src/screener/valuation.js'
 import { describe, test } from 'bun:test'
@@ -195,10 +196,19 @@ describe('strict FCFF DCF deterministic engine', () => {
     assert.equal(imported.symbol, '00700.HK')
     assert.equal(imported.review_status, 'draft')
     const v = evaluate(imported, 50, undefined, imported.report_date)
-    assert.ok(Math.abs(v.pw_val - strictDcf.expectedValue!) < 0.03)
+    assert.equal(v.from_published, true)
+    assert.equal(v.pw_val, strictDcf.expectedValue)
+    assert.equal(v.strict_perp_irr_pct, strictDcf.reverseDcf?.impliedIrrPct)
+    const repriced = evaluate(imported, 40, undefined, imported.report_date)
+    assert.equal(repriced.base_val, v.base_val)
+    assert.notEqual(repriced.strict_perp_irr_pct, v.strict_perp_irr_pct)
+    assert.equal(evaluate(imported, 50, undefined, '2026-12-03').from_published, false)
+    const edited = evaluate(calibrate(imported, { base_opm_pct: 31 }), 50, undefined, imported.report_date)
+    assert.equal(edited.from_published, false)
+    assert.notEqual(edited.base_val, v.base_val)
     for (const scenario of strictDcf.scenarios) {
       const value = { bear: v.bear_val, base: v.base_val, bull: v.bull_val }[scenario.id]
-      assert.ok(Math.abs(value - scenario.intrinsicValuePerShare) < 0.03)
+      assert.equal(value, scenario.intrinsicValuePerShare)
     }
   })
 

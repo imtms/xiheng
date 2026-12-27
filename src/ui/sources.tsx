@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react'
 import { isReviewDue } from '../lib/review.js'
 import { symbolKey } from '../screener/model.js'
-import type { Scan } from '../screener/market.js'
+import { figureColumns, Evidence } from './comparison.js'
+import type { Scan, ScanRow } from '../screener/market.js'
 import {
   api,
   convertible,
   date,
+  priceDay,
   errorText,
   num,
   pct,
@@ -13,6 +15,7 @@ import {
   Stock,
   Table,
   type Listing,
+  type Col,
   type Open,
   type Add,
   type Admin,
@@ -20,34 +23,53 @@ import {
 
 import type { Monitor } from '../screener/portfolio.js'
 export type Actions = {
+  compare: Open
   existing: Set<string>
   open: Open
   add: Add
   busy: boolean
   onMonitor?: (next: Monitor, msg: string) => void
 }
-export function Library({ reports, existing, open, add, busy, onMonitor }: { reports: Listing[] } & Actions) {
+export function Library({
+  reports,
+  existing,
+  open,
+  add,
+  busy,
+  onMonitor,
+  compare,
+}: { reports: Listing[] } & Actions) {
   const [syncing, setSyncing] = useState(false)
+  const [error, setError] = useState('')
   const known = (r: Listing) => existing.has(symbolKey(r.symbol))
   const unimportedCount = reports.filter((r) => !known(r) && convertible(r)).length
   async function syncAll() {
     if (syncing) return
     setSyncing(true)
+    setError('')
     try {
       const res = await api<{ imported: string[]; updated: string[]; monitor: Monitor }>('reports/sync-all', {})
       onMonitor?.(res.monitor, `已一键同步：新带入 ${res.imported.length} 只，更新 ${res.updated.length} 只`)
+    } catch (e) {
+      setError(errorText(e))
     } finally {
       setSyncing(false)
     }
   }
   return (
-    <Table
+    <Table<Listing>
       rows={reports}
+      open={compare}
       title={
         <div className="head between wrap">
           <div>
             <h2>析衡报告</h2>
-            <small>带入时自动拉取实时行情 · 保留人工校准</small>
+            {error && (
+              <p className="negative" role="alert">
+                {error}
+              </p>
+            )}
+            <small>严格 DCF · 原估值日快照 · 点击标的对照来源</small>
           </div>
           <button className="primary" disabled={busy || syncing} onClick={syncAll}>
             {syncing ? '正在同步…' : `一键同步新/更新报告${unimportedCount ? ` (${unimportedCount})` : ''}`}
@@ -61,12 +83,19 @@ export function Library({ reports, existing, open, add, busy, onMonitor }: { rep
         '隐含 IRR > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
       }}
       columns={[
-        ['标的', (r) => <Stock item={r} />, (r) => r.symbol],
+        ['标的', (r) => <Stock item={{ ...r, symbol: r.key }} open={compare} />, (r) => r.key],
         ['分析日', (r) => date(r.analyzedAt), (r) => r.analyzedAt],
-        ['分析价', (r) => (r.currency || '') + ' ' + num(r.price), (r) => r.price],
-        ['综合估值', (r) => num(r.expectedValue), (r) => r.expectedValue],
-        ['严格 DCF', (r) => num(r.dcfExpectedValue), (r) => r.dcfExpectedValue],
-        ['隐含 IRR', (r) => pct(r.dcfImpliedIrr), (r) => r.dcfImpliedIrr],
+        ...figureColumns<Listing>((r) => priceDay(r.priceDate)),
+        [
+          '情景目标价',
+          (r) => (
+            <>
+              {num(r.expectedValue)}
+              <small className="company">{r.holdingYears ? r.holdingYears + ' 年' : ''}</small>
+            </>
+          ),
+          (r) => r.expectedValue,
+        ],
         [
           '下次复核',
           (r) => (
@@ -98,7 +127,8 @@ export function Library({ reports, existing, open, add, busy, onMonitor }: { rep
   )
 }
 type Job = { running: boolean; done: number; total: number; error: string }
-export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
+export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actions) {
+  const [extended, setExtended] = useState(false)
   const [scan, setScan] = useState<Scan | null>(null),
     [job, setJob] = useState<Job>(),
     [error, setError] = useState(''),
@@ -134,8 +164,10 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
         csv,
         source: 'Morningstar',
       })
+      await load()
+      onMonitor?.(await api<Monitor>('monitor'), '外部评级已同步')
       setRatingMsg(
-        `已导入 ${res.imported} 条（累计 ${res.total} 条，命中工作台标的 ${res.matched_targets.length} 只）。下次扫描或刷新页面即显示。`,
+        `已导入 ${res.imported} 条（累计 ${res.total} 条，命中工作台标的 ${res.matched_targets.length} 只）。已同步至扫描和研究。`,
       )
     } catch (e) {
       setRatingMsg(errorText(e))
@@ -235,8 +267,9 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
         <small>
           数据源为 SEC（含 20-F IFRS）与东方财富（A 股两阶段剪枝 + 24h 缓存）。扫描结果不自动加入研究。
         </small>
-        <details className="detail">
-          <summary>导入外部评级 CSV（如 Morningstar 5star / wide 护城河导出）</summary>
+        <details>
+          <summary>导入外部评级 CSV</summary>
+          <small>支持 Morningstar 星级、护城河和公允价值。</small>
           <div className="inline">
             <input
               type="file"
@@ -251,8 +284,13 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
         {stats && (
           <div className="between wrap">
             <p>
-              上次扫描 {scan?.generated_at}（{scan?.strict === false ? '宽松预警' : '严格硬否决'}）　指数池{' '}
-              {Object.values(stats.universe_counts).reduce((a, b) => a + b, 0)}　计划 {stats.scanned_target_count}
+              上次扫描 {scan?.generated_at}
+              {scan?.passed.some((r) => r.rebuilt)
+                ? ' · 旧快照补算' + (!scan.macro ? '（当前宏观参数）' : '')
+                : ''}{' '}
+              · 点击标的对照来源（{scan?.strict === false ? '宽松预警' : '严格硬否决'}）　指数池{' '}
+              {Object.values(stats.universe_counts).reduce((a, b) => a + b, 0)}　计划{' '}
+              {stats.scanned_target_count}
               {stats.skipped_by_cap_count ? ` · 市值跳过 ${stats.skipped_by_cap_count}` : ''} · 取得财报{' '}
               {stats.fetched_financials_count}　通过 {stats.passed_count}　未通过 {stats.rejected_count}
             </p>
@@ -266,8 +304,15 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
       </div>
       {scan && (
         <Table
+          open={compare}
           key={scan.generated_at}
           id="scanner-table"
+          extra={
+            <button aria-pressed={extended} onClick={() => setExtended(!extended)}>
+              {extended ? '精简列' : '更多指标'}
+            </button>
+          }
+          onReset={() => setExtended(false)}
           rows={[...scan.passed, ...scan.rejected]}
           filters={{
             初估值得精算: (r) => r.passed && r.draft_verdict === '初估值得精算',
@@ -278,7 +323,7 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
           }}
           defaultFilter="已通过"
           columns={[
-            ['标的', (r) => <Stock item={r} />, (r) => r.symbol],
+            ['标的', (r) => <Stock item={r} open={compare} />, (r) => r.symbol],
             [
               '初估结论',
               (r) =>
@@ -291,29 +336,35 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
                 ),
               (r) => r.draft_verdict,
             ],
-            ['安全边际', (r) => <span className={(r.mos_pct ?? -1) > 0 ? 'green' : ''}>{pct(r.mos_pct)}</span>, (r) => r.mos_pct],
-            ['永续 IRR', (r) => <b className={(r.strict_perp_irr_pct ?? 0) > 10 ? 'green' : ''}>{pct(r.strict_perp_irr_pct)}</b>, (r) => r.strict_perp_irr_pct],
-            ['隐含 10Y 增速', (r) => pct(r.implied_10y_rev_cagr_pct), (r) => r.implied_10y_rev_cagr_pct],
-            ['优先分', (r) => <b>{r.triage_score}</b>, (r) => r.triage_score],
-            ['扫描价 / 基准', (r) => num(r.price) + ' / ' + num(r.base_val), (r) => r.price],
-            ['PE', (r) => num(r.pe), (r) => r.pe],
-            ['ROIC', (r) => pct(r.roic_pct), (r) => r.roic_pct],
-            ['FCF 收益率', (r) => pct(r.fcf_ex_sbc_yield_pct), (r) => r.fcf_ex_sbc_yield_pct],
-            [
-              '外部 / A-H',
-              (r) => (
-                <div className="inline">
-                  {r.external_rating && (
-                    <span className="badge positive">
-                      {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
-                      {r.external_rating.moat ? ' ' + r.external_rating.moat : ''}
-                    </span>
-                  )}
-                  {r.ah_pair_code && <span className="badge">{r.ah_pair_code}</span>}
-                  {!r.external_rating && !r.ah_pair_code && '—'}
-                </div>
-              ),
-            ],
+            ...figureColumns<ScanRow>(() => priceDay(scan.generated_at)),
+            ...(extended
+              ? ([
+                  [
+                    '隐含 10Y 增速',
+                    (r) => (r.implied_rev_bound || '') + pct(r.implied_10y_rev_cagr_pct),
+                    (r) => r.implied_10y_rev_cagr_pct,
+                  ],
+                  ['优先分', (r) => <b>{r.triage_score}</b>, (r) => r.triage_score],
+                  ['PE', (r) => num(r.pe), (r) => r.pe],
+                  ['ROIC', (r) => pct(r.roic_pct), (r) => r.roic_pct],
+                  ['FCF 收益率', (r) => pct(r.fcf_ex_sbc_yield_pct), (r) => r.fcf_ex_sbc_yield_pct],
+                  [
+                    '外部 / A-H',
+                    (r) => (
+                      <div className="inline">
+                        {r.external_rating && (
+                          <span className="badge positive">
+                            {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
+                            {r.external_rating.moat ? ' ' + r.external_rating.moat : ''}
+                          </span>
+                        )}
+                        {r.ah_pair_code && <span className="badge">{r.ah_pair_code}</span>}
+                        {!r.external_rating && !r.ah_pair_code && '—'}
+                      </div>
+                    ),
+                  ],
+                ] as Col<ScanRow>[])
+              : []),
             [
               '财务核查',
               (r) => (
@@ -321,6 +372,7 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
                   <summary className={r.passed ? '' : 'negative'}>
                     {r.passed ? '通过' : '未通过'} · {r.warnings.length} 项预警
                   </summary>
+                  {r.valuation_error && <p>{r.valuation_error}</p>}
                   {r.report_end} · {r.indices.join(' / ')}
                   {[...r.fail_reasons, ...r.warnings].map((s, i) => (
                     <p key={i}>{s}</p>
@@ -336,7 +388,7 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
                     <button className="link" onClick={() => open(r.symbol)}>
                       打开研究
                     </button>
-                  ) : r.passed ? (
+                  ) : r.passed && !r.valuation_error ? (
                     <button disabled={busy} onClick={() => add(r.symbol, 'scan')}>
                       加入候选
                     </button>
@@ -358,7 +410,15 @@ export function Scanner({ existing, open, add, busy, onMonitor }: Actions) {
   )
 }
 const labels = { waiting: '等待分析', analyzing: '分析中', ready: '已发布', failed: '分析失败' }
-export function Publishing({ admin: a, reload }: { admin: Admin; reload: () => Promise<void> }) {
+export function Publishing({
+  admin: a,
+  reload,
+  compare,
+}: {
+  compare: Open
+  admin: Admin
+  reload: () => Promise<void>
+}) {
   const [busy, setBusy] = useState(false),
     [notice, setNotice] = useState(''),
     [symbol, setSymbol] = useState('')
@@ -442,7 +502,13 @@ export function Publishing({ admin: a, reload }: { admin: Admin; reload: () => P
           分析中: (r) => r.status === 'analyzing',
         }}
         columns={[
-          ['标的', (r) => <Stock item={r} />, (r) => r.symbol],
+          [
+            '标的',
+            (r) => (
+              <Stock item={{ ...r, symbol: symbolKey(r.symbol) }} open={r.hasAnalysis ? compare : undefined} />
+            ),
+            (r) => r.symbol,
+          ],
           [
             '状态',
             (r) => (
@@ -476,7 +542,8 @@ export function Publishing({ admin: a, reload }: { admin: Admin; reload: () => P
                     : ''}
                   {date(r.nextReviewAt)}
                 </summary>
-                {r.reviewSource === 'ai' ? '模型安排' : '季度兜底'} · {r.reviewReason || '完成分析后设置'}
+                {r.reviewSource === 'ai' ? '模型安排' : '季度兜底'} ·{' '}
+                <Evidence text={r.reviewReason || '完成分析后设置'} />
               </details>
             ),
             (r) => r.nextReviewAt,

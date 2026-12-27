@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Search, X } from 'lucide-react'
-import { ticker, symbolKey } from '../screener/model.js'
-import type { readManifest } from '../services/repository.js'
+import { ticker, symbolKey, marketCurrency } from '../screener/model.js'
+import type { ReportListing } from '../screener/reports.js'
 import type { AnalysisTask } from '../services/tasks.js'
 import type { Monitor } from '../screener/portfolio.js'
 
-export type Listing = Awaited<ReturnType<typeof readManifest>>['targets'][number]
+export type Listing = ReportListing
 export type Admin = { targets: AnalysisTask[]; pendingDeletions: string[] }
 export type Open = (symbol: string) => void
 export type Add = (symbol: string, source: 'scan' | 'live' | 'report') => void
@@ -27,12 +27,17 @@ export async function api<T>(
 export const num = (n?: number | null, digits = 2) => (n == null ? '—' : n.toFixed(digits))
 export const pct = (n?: number | null) => (n == null ? '—' : num(n) + '%')
 export const date = (s?: string | null) =>
-  s ? new Date(s).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }) : '—'
+  s && Number.isFinite(Date.parse(s))
+    ? new Date(s).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
+    : '—'
+// The workbench stores local timestamps without a zone. Preserve the recorded calendar day.
+export const priceDay = (s?: string) =>
+  !s ? undefined : /^\d{4}-\d{2}-\d{2}( |$)/.test(s) ? s.slice(0, 10) : date(s)
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : '请求失败')
 export function convertible(r: Listing) {
   try {
     const market = ticker(r.symbol).market
-    return r.dcfExpectedValue != null && !!r.price && r.currency === { US: 'USD', CN: 'CNY', HK: 'HKD' }[market]
+    return r.dcfExpectedValue != null && !!r.price && r.currency === marketCurrency[market]
   } catch {
     return false
   }
@@ -48,7 +53,7 @@ export function Preview({ symbol }: { symbol: string }) {
 export function Stock({ item, open }: { item: { symbol: string; name?: string | null }; open?: Open }) {
   const content = (
     <>
-      {item.symbol}
+      {symbolKey(item.symbol)}
       <small title={item.name || ''}>{item.name}</small>
     </>
   )
@@ -145,7 +150,7 @@ export function Table<T extends Item>({
       (!market || market === group(r)) &&
       (!filter || filters?.[filter]?.(r)) &&
       ((r.symbol + ' ' + r.name).toLowerCase().includes(query.trim().toLowerCase()) ||
-        (/^\d+\.HK$/i.test(query.trim()) && symbolKey(r.symbol) === symbolKey(query))),
+        symbolKey(r.symbol) === symbolKey(query.trim())),
   )
   const key = columns[sort]?.[2]
   if (key)

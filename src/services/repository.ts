@@ -71,33 +71,36 @@ const writeJsonAtomic = async (filePath: string, value: unknown) => {
   await rename(temporaryPath, filePath)
 }
 
-const valuationSummary = (analysis: PublishableAnalysis) => {
+export const valuationSummary = (analysis: {
+  company: { price?: number; currency?: string }
+  valuation?: Partial<NonNullable<PublishableAnalysis['valuation']>>
+}) => {
   const price = analysis.company.price
   const scenarios = analysis.valuation?.scenarios ?? []
-  const hasValuation = scenarios.length > 0 && scenarios.every(
-    (scenario) => Number.isFinite(scenario.value) && Number.isFinite(scenario.probability),
-  )
+  const hasValuation =
+    scenarios.length > 0 &&
+    scenarios.every((scenario) => Number.isFinite(scenario.value) && Number.isFinite(scenario.probability))
   const strictDcf = analysis.valuation?.strictDcf
-  const dcfExpectedValue = strictDcf?.applicable
-    && typeof strictDcf.expectedValue === 'number'
-    && Number.isFinite(strictDcf.expectedValue)
-    ? strictDcf.expectedValue
-    : undefined
-  const dcfImpliedIrr = strictDcf?.applicable
-    && typeof strictDcf.reverseDcf?.impliedIrrPct === 'number'
-    && Number.isFinite(strictDcf.reverseDcf.impliedIrrPct)
-    ? strictDcf.reverseDcf.impliedIrrPct
-    : undefined
+  const dcfExpectedValue =
+    strictDcf?.applicable &&
+    typeof strictDcf.expectedValue === 'number' &&
+    Number.isFinite(strictDcf.expectedValue)
+      ? strictDcf.expectedValue
+      : undefined
+  const dcfImpliedIrr =
+    strictDcf?.applicable &&
+    typeof strictDcf.reverseDcf?.impliedIrrPct === 'number' &&
+    Number.isFinite(strictDcf.reverseDcf.impliedIrrPct)
+      ? strictDcf.reverseDcf.impliedIrrPct
+      : undefined
   return {
-    price: typeof price === 'number' && Number.isFinite(price) && price > 0
-      ? price
-      : null,
-    currency: analysis.company.currency?.trim().toUpperCase() || 'CNY',
+    price: typeof price === 'number' && Number.isFinite(price) && price > 0 ? price : null,
+    currency: analysis.company.currency?.trim().toUpperCase() || '',
     expectedValue: hasValuation
       ? scenarios.reduce((total, scenario) => total + scenario.value * (scenario.probability / 100), 0)
       : null,
-    ...(dcfExpectedValue !== undefined ? { dcfExpectedValue } : {}),
-    ...(dcfImpliedIrr !== undefined ? { dcfImpliedIrr } : {}),
+    dcfExpectedValue,
+    dcfImpliedIrr,
   }
 }
 

@@ -6,6 +6,7 @@ import { analysisModel, analysisReasoningEffort } from './lib/analysis-config.js
 import { adminPage } from './lib/admin-page.js'
 import { isValidSymbol, normalizeSymbol } from './lib/symbol.js'
 import adminRoutes from './routes/admin.js'
+import { refreshDueWatches } from './screener/service.js'
 import screenerRoutes from './routes/screener.js'
 import { frontendRepoPath, readManifest } from './services/repository.js'
 import { initializeTasks, recoverInterruptedTasks } from './services/tasks.js'
@@ -78,6 +79,22 @@ const server = app.listen(port, host, () => {
   console.log(`析衡研究后台：http://${host}:${port}`)
 })
 
-const shutdown = () => server.close()
+// Only user-managed automatic observations are eligible. Never schedule paid analysis.
+async function pollObservations() {
+  try {
+    const failed = await refreshDueWatches()
+    if (failed.length) console.warn('自动观察刷新失败', failed.length)
+  } catch {
+    console.warn('自动观察暂时不可用')
+  }
+  watchTimer = setTimeout(pollObservations, 3600000)
+  watchTimer.unref()
+}
+let watchTimer = setTimeout(pollObservations, 60000)
+watchTimer.unref()
+const shutdown = () => {
+  clearTimeout(watchTimer)
+  server.close()
+}
 process.once('SIGINT', shutdown)
 process.once('SIGTERM', shutdown)

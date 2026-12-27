@@ -18,12 +18,14 @@ import {
   refreshStaleFinancials,
   syncAllReports,
   syncReport,
+  sources,
   update,
 } from '../screener/service.js'
+import { changeSchema, changeWatch, requestSchema, startWatch, watchView } from '../screener/watch-service.js'
 import { scan, technicalCheck, universe } from '../screener/market.js'
 import { save } from '../screener/storage.js'
 import { alerts, barkStatus, message, send } from '../screener/bark.js'
-import { readManifest } from '../services/repository.js'
+import { reportCatalog } from '../screener/reports.js'
 import { isReviewDue } from '../lib/review.js'
 import { listTasks } from '../services/tasks.js'
 
@@ -53,12 +55,27 @@ router.use((req, res, next) => {
 router.get('/monitor', async (_req, res) => res.json(await monitorWithContext()))
 router.post('/refresh', async (_req, res) => res.json(await refresh()))
 router.get('/policy', (_req, res) => res.json(policy))
-router.get('/reports', async (_req, res) => res.json(await readManifest()))
+router.get('/reports', async (_req, res) => res.json(await reportCatalog()))
+router.get('/watch/:symbol', (req, res) => res.json(watchView(req.params.symbol)))
+router.post('/watch/:symbol', (req, res) =>
+  res.json(changeWatch(req.params.symbol, changeSchema.parse(req.body))),
+)
+router.post('/watch/:symbol/ai', (req, res) =>
+  res.status(202).json(startWatch(req.params.symbol, requestSchema.parse(req.body))),
+)
+router.get('/sources/:symbol', async (req, res) => res.json(await sources(symbol.parse(req.params.symbol))))
 router.get('/target/:symbol', async (req, res) => res.json(await detail(req.params.symbol)))
 router.post('/target/:symbol/refresh-financials', async (req, res) =>
   res.json(await refreshFinancials(req.params.symbol)),
 )
-router.post('/target/:symbol/sync-report', async (req, res) => res.json(await syncReport(req.params.symbol)))
+router.post('/target/:symbol/sync-report', async (req, res) =>
+  res.json(
+    await syncReport(
+      req.params.symbol,
+      z.strictObject({ revision: revision.optional() }).parse(req.body || {}).revision,
+    ),
+  ),
+)
 router.post('/reports/sync-all', async (_req, res) => res.json(await syncAllReports()))
 router.post('/refresh-stale-financials', async (req, res) => {
   const p = z.strictObject({ max_days: z.number().int().min(30).max(730).default(120) }).parse(req.body || {})

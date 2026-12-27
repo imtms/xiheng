@@ -6,6 +6,7 @@ import {
   isValidReviewAt,
   type ReviewSource,
 } from '../lib/review.js'
+import { symbolKey } from '../screener/model.js'
 import { normalizeSymbol, requireValidSymbol } from '../lib/symbol.js'
 import { readManifest } from './repository.js'
 
@@ -167,7 +168,8 @@ export const listPendingDeletions = async () => {
 
 export const createTask = async (rawSymbol: string) => {
   const symbol = requireValidSymbol(rawSymbol)
-  const existing = tasks.get(symbol)
+  const existing =
+    tasks.get(symbol) ?? [...tasks.values()].find((task) => symbolKey(task.symbol) === symbolKey(symbol))
   if (existing) return { task: existing, created: false }
 
   const task: AnalysisTask = {

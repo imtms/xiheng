@@ -1,5 +1,16 @@
 import YahooFinance from 'yahoo-finance2'
-import { now, policy, round, fallbackMacro, ticker, type ExternalRating, type Macro, type Quote } from './model.js'
+import {
+  marketCurrency,
+  targetSchema,
+  now,
+  policy,
+  round,
+  fallbackMacro,
+  ticker,
+  type ExternalRating,
+  type Macro,
+  type Quote,
+} from './model.js'
 import {
   cnQuickStage0,
   cnSnapshot,
@@ -83,6 +94,8 @@ export function parseQuotes(text: string) {
     if (!Number.isFinite(price) || price <= 0) continue
     quotes[match[1]] = {
       price,
+      as_of: now(),
+      via: 'market',
       name: f[1],
       change_pct: prior > 0 ? round((price / prior - 1) * 100) : 0,
       total_mcap_b: cap > 0 ? round(cap * 0.1, 3) : null,
@@ -402,6 +415,19 @@ export async function financials(
 }
 
 type AutoValuation = {
+  model_type?: ReturnType<typeof buildTarget>['model_type']
+  pw_val?: number | null
+  irr_bound?: string
+  implied_rev_bound?: string
+  valuation_date?: string
+  valuation_error?: string
+  rebuilt?: boolean
+  prior?: {
+    base_val?: number | null
+    pw_val?: number | null
+    mos_pct?: number | null
+    strict_perp_irr_pct?: number | null
+  }
   base_val?: number | null
   mos_pct?: number | null
   strict_perp_irr_pct?: number | null
@@ -418,6 +444,50 @@ export type ScanRow = ReturnType<typeof screen> &
     ah_pair_code?: string
     external_rating?: ExternalRating
   }
+
+export function scanTarget(row: ScanRow, macro: Macro, at: string) {
+  const identity = ticker(row.symbol)
+  if (identity.market !== row.market || row.currency !== marketCurrency[identity.market])
+    throw Error('扫描市场或币种不匹配')
+  const target = buildTarget({ ...row, symbol: identity.symbol }, row.name, row.sector || '', macro)
+  target.scan_at = at
+  if (row.ah_pair_code) target.ah_pair_code = row.ah_pair_code
+  // Older scans predate some optional ratios. Persist unknowns as null, never as zero.
+  if (target.forensic_summary)
+    for (const [k, v] of Object.entries(target.forensic_summary)) {
+      if (v === undefined) target.forensic_summary[k] = null
+    }
+  return targetSchema.parse(target)
+}
+export function scanFigures(row: ScanRow, macro: Macro, at: string): AutoValuation {
+  try {
+    const ev = evaluate(scanTarget(row, macro, at), row.price, macro, at.slice(0, 10))
+    return {
+      model_type: ev.model_type,
+      valuation_date: ev.valuation_date,
+      base_val: ev.base_val,
+      pw_val: ev.pw_val,
+      mos_pct: ev.mos_pct,
+      strict_perp_irr_pct: ev.strict_perp_irr_pct,
+      irr_bound: ev.irr_bound,
+      implied_10y_rev_cagr_pct: ev.implied_10y_rev_cagr_pct,
+      implied_rev_bound: ev.implied_rev_bound,
+      draft_verdict: ev.draft_verdict,
+      business_type: ev.business_type,
+      ai_wall: ev.ai_wall,
+    }
+  } catch {
+    return {
+      valuation_error: '财报字段或币种不完整，请重新扫描',
+      base_val: null,
+      pw_val: null,
+      mos_pct: null,
+      strict_perp_irr_pct: null,
+      implied_10y_rev_cagr_pct: null,
+      draft_verdict: undefined,
+    }
+  }
+}
 
 export async function scan(
   markets: Market[],
@@ -441,6 +511,7 @@ export async function scan(
     markets.includes('CN') ? ahPairs(refresh) : Promise.resolve({} as Record<string, string>),
   ])
   const ratings = read<Record<string, ExternalRating>>('external_ratings.json', {})
+  const generated_at = now()
   let done = 0
   let skippedByCap = 0
   const results: ScanRow[] = []
@@ -468,33 +539,15 @@ export async function scan(
         if (snap) {
           const screened = screen(snap, { strict })
           const name = item.name || q.name || item.symbol
-          let autoVal: AutoValuation = {}
-          if (screened.passed) {
-            try {
-              const draft = buildTarget(snap, name, item.sector || '', macro)
-              const ev = evaluate(draft, q.price, macro)
-              autoVal = {
-                base_val: ev.base_val,
-                mos_pct: ev.mos_pct,
-                strict_perp_irr_pct: ev.strict_perp_irr_pct,
-                implied_10y_rev_cagr_pct: ev.implied_10y_rev_cagr_pct,
-                draft_verdict: ev.draft_verdict,
-                business_type: ev.business_type,
-                ai_wall: ev.ai_wall,
-              }
-            } catch {
-              /* Auto-valuation is best-effort enrichment; keep scan row even if valuation throws. */
-            }
-          }
-          results.push({
+          const row: ScanRow = {
             ...screened,
-            ...autoVal,
             name,
             indices: item.indices,
             sector: item.sector,
             ah_pair_code: item.market === 'CN' ? lookupAhPair(item.symbol, pairs) : undefined,
             external_rating: ratings[item.symbol],
-          })
+          }
+          results.push(screened.passed ? { ...row, ...scanFigures(row, macro, generated_at) } : row)
         }
       } catch {
         /* Individual missing reports count toward the disclosed coverage shortfall. */
@@ -505,19 +558,11 @@ export async function scan(
   }
   await Promise.all(Array.from({ length: clampWorkers(workers) }, processNext))
   if (!results.length) throw Error('未获取到财报，保留上次结果')
-  const verdictRank = (v?: string) => (v === '初估值得精算' ? 0 : v === '折价待排雷' ? 1 : v === '待附注复核' ? 2 : 3)
-  const passed = results
-    .filter((r) => r.passed)
-    .sort(
-      (a, b) =>
-        verdictRank(a.draft_verdict) - verdictRank(b.draft_verdict) ||
-        (b.mos_pct ?? -999) - (a.mos_pct ?? -999) ||
-        b.triage_score - a.triage_score ||
-        (b.fcf_ex_sbc_yield_pct ?? -99) - (a.fcf_ex_sbc_yield_pct ?? -99),
-    )
+  const passed = rankPassed(results.filter((r) => r.passed))
   const rejected = results.filter((r) => !r.passed)
   return {
-    generated_at: now(),
+    generated_at,
+    macro,
     strict,
     passed,
     rejected,
@@ -531,6 +576,18 @@ export async function scan(
       rejected_count: rejected.length,
     },
   }
+}
+
+export function rankPassed(rows: ScanRow[]) {
+  const verdictRank = (v?: string) =>
+    v === '初估值得精算' ? 0 : v === '折价待排雷' ? 1 : v === '待附注复核' ? 2 : 3
+  return rows.sort(
+    (a, b) =>
+      verdictRank(a.draft_verdict) - verdictRank(b.draft_verdict) ||
+      (b.mos_pct ?? -999) - (a.mos_pct ?? -999) ||
+      b.triage_score - a.triage_score ||
+      (b.fcf_ex_sbc_yield_pct ?? -99) - (a.fcf_ex_sbc_yield_pct ?? -99),
+  )
 }
 
 export interface TechnicalSnapshot {

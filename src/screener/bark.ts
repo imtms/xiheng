@@ -77,10 +77,11 @@ export function alerts(
       .filter((s) => s.breached && (force || !previous.sentinels[s.sentinel_id]))
       .map(
         (s) =>
-          `[${s.priority}] ${s.symbol} · ${s.metric} ${s.current}${s.unit} · 阈值 ${s.op} ${s.threshold}${s.unit} · ${s.action}`,
+          `[${s.priority}] ${s.symbol} · ${s.condition}${s.kind === 'number' ? ' · 实际 ' + s.current + s.unit : ''} · ${s.action}`,
       )
     if (lines.length) out.push(message('证伪哨兵 · ' + lines.length + ' 项触发', lines.join('\n'), true))
-    for (const s of report.sentinels) next.sentinels[s.sentinel_id] = s.breached
+    for (const s of report.sentinels)
+      if (s.breached || s.status === '未触发') next.sentinels[s.sentinel_id] = s.breached
   }
   if (cfg.notify_on_ah_arbitrage_flip) {
     const verifiedAh = report.ah_arbitrage.filter((a) => a.review_status === 'verified')

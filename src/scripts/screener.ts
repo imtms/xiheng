@@ -9,6 +9,7 @@ import {
   monitorWithContext,
   refresh,
   syncAllReports,
+  refreshDueWatches,
 } from '../screener/service.js'
 import { scan, universe } from '../screener/market.js'
 import { policy, ticker } from '../screener/model.js'
@@ -125,7 +126,8 @@ switch (command) {
     // Unattended daily pipeline: live quotes + macro + A/H backfill -> sync AI reports -> optional scan -> Bark digest.
     // Never invokes paid LLM calls, trades, or git push/deploy.
     if (!o.offline) await refresh()
-    const synced = await syncAllReports()
+    const synced = o.offline ? { imported: [], updated: [] } : await syncAllReports()
+    const watchFailures = o.offline ? [] : await refreshDueWatches()
     let scanData = latestScan()
     if (o['with-scan'] && !o.offline) {
       const count = z.coerce.number().int()
@@ -145,13 +147,22 @@ switch (command) {
     const dueReviews = tasks
       .filter((t) => t.hasAnalysis && t.nextReviewAt && isReviewDue(t.nextReviewAt))
       .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
-    const buyZone = m.ranked.filter((r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER')
-    const topScan = (scanData?.passed || [])
-      .filter((r) => r.draft_verdict === '初估值得精算')
-      .slice(0, 8)
+    const watchActions = m.observations.filter((s) => ['已触发', '待核实', '已到期'].includes(s.status))
+    const buyZone = m.ranked.filter(
+      (r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER',
+    )
+    const topScan = (scanData?.passed || []).filter((r) => r.draft_verdict === '初估值得精算').slice(0, 8)
     output(
       'daily',
-      { generated_at: m.generated_at, synced: { imported: synced.imported, updated: synced.updated }, buyZone, dueReviews, topScan },
+      {
+        generated_at: m.generated_at,
+        synced: { imported: synced.imported, updated: synced.updated },
+        buyZone,
+        dueReviews,
+        topScan,
+        watchActions,
+        watchFailures,
+      },
       [
         `# 析衡每日自动巡检 · ${m.generated_at}`,
         `报告同步：新带入 ${synced.imported.length} 只 / 更新 ${synced.updated.length} 只`,
@@ -164,6 +175,11 @@ switch (command) {
         ...topScan.map(
           (r) =>
             `- ${r.symbol} ${r.name} · MoS ${r.mos_pct ?? '—'}% · 永续 IRR ${r.strict_perp_irr_pct ?? '—'}% · 优先分 ${r.triage_score}`,
+        ),
+        ...watchFailures.map((symbol) => '- 观察财报更新失败 · ' + symbol),
+        ...watchActions.map(
+          (s) =>
+            `- ${s.stage === 'verified' ? '终审' : '候选'} · ${s.symbol} ${s.priority} ${s.status} · ${s.condition}`,
         ),
         ...m.factor_audit.warnings.map((w) => `- 护栏预警：${w}`),
         ...dueReviews.map((r) => `- 报告到期复核：${r.symbol} ${r.name || ''}（${r.nextReviewAt}）`),

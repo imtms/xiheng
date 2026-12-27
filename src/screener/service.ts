@@ -3,6 +3,7 @@ import {
   now,
   round,
   ticker,
+  symbolKey,
   externalRatingSchema,
   type ExternalRating,
   type Quote,
@@ -10,14 +11,43 @@ import {
   type Plan,
 } from './model.js'
 import { read, save, stateDir } from './storage.js'
-import { initial, monitor, targets, stateSchema, sentinels, type MonitorOptions, type State } from './portfolio.js'
-import { ahPairs, financials, getQuotes, lookupAhPair, rates, type Scan } from './market.js'
+import {
+  initial,
+  monitor,
+  targets,
+  stateSchema,
+  valuationDate,
+  newerReport,
+  type MonitorOptions,
+  type State,
+} from './portfolio.js'
+import {
+  today,
+  validDay,
+  plusDays,
+  observeMetrics,
+  priceMetric,
+  sentinels,
+  observation,
+  type MetricMap,
+} from './watch.js'
+import {
+  ahPairs,
+  financials,
+  getQuotes,
+  lookupAhPair,
+  rates,
+  rankPassed,
+  scanFigures,
+  scanTarget,
+  type ScanRow,
+  type Scan,
+} from './market.js'
 import { buildTarget } from './analysis.js'
-import { context, reportFor, fromReport } from './reports.js'
+import { reportCatalog, context, reportFor, fromReport } from './reports.js'
 import { applyPlan } from './lab.js'
-import type { Changes } from './calibration.js'
+import { values, type Changes } from './calibration.js'
 import { evaluate } from './valuation.js'
-import { readManifest } from '../services/repository.js'
 
 export class Conflict extends Error {}
 export function load() {
@@ -73,19 +103,12 @@ export function find(state: State, symbol: string) {
   return target
 }
 
-export async function manifestDateMap() {
+export async function manifestDateMap(state = load()) {
   try {
-    const manifest = await readManifest()
-    const map: Record<string, string> = {}
-    for (const item of manifest.targets) {
-      if (!item.analyzedAt) continue
-      try {
-        map[ticker(item.symbol).symbol] = item.analyzedAt
-      } catch {
-        map[item.symbol.toUpperCase()] = item.analyzedAt
-      }
-    }
-    return map
+    const linked = new Set([...targets(state).values()].filter((t) => t.report_symbol).map((t) => t.symbol))
+    if (!linked.size) return {}
+    const manifest = await reportCatalog(linked)
+    return Object.fromEntries(manifest.targets.map((t) => [t.key, t.valuationGeneratedAt]))
   } catch {
     return {}
   }
@@ -93,31 +116,73 @@ export async function manifestDateMap() {
 
 export async function monitorWithContext(markets?: string[]) {
   const state = load()
-  const [ratings, manifestDates] = [loadExternalRatings(), await manifestDateMap()]
+  const [ratings, manifestDates] = [loadExternalRatings(), await manifestDateMap(state)]
   return monitor(state, markets, { ratings, manifestDates })
 }
 
+export async function sources(raw: string, state = load()) {
+  const symbol = symbolKey(raw)
+  const target = targets(state).get(symbol)
+  const quote = target && state.quotes[target.quote_code]
+  const sheet = latestScan(state)
+  const row = sheet?.passed.find((r) => r.symbol === symbol) ?? sheet?.rejected.find((r) => r.symbol === symbol)
+  let assumptions
+  if (row?.passed && sheet && !row.valuation_error) {
+    try {
+      assumptions = values(scanTarget(row, sheet.macro || state.macro, sheet.generated_at))
+    } catch {
+      // Older snapshots can still be read even if the inputs cannot be reconstructed.
+    }
+  }
+  const scan =
+    row && sheet
+      ? {
+          row,
+          at: sheet.generated_at,
+          rebuilt: row.rebuilt,
+          currentMacro: row.rebuilt && !sheet.macro,
+          assumptions,
+        }
+      : null
+  let reportError = ''
+  const report = await context(symbol).catch(() => {
+    reportError = '无法读取关联报告，保留其他来源。'
+    return null
+  })
+  const work =
+    target && quote
+      ? {
+          ...evaluate(target, quote.price, state.macro, valuationDate(target, quote, state.generated_at)),
+          priceDate: quote.as_of || (!quote.historical ? state.generated_at : undefined),
+          financialDate:
+            target.model_type === 'fcff_dcf'
+              ? target.bridge.bs_date
+              : target.model_type === 'insurer_excess_return'
+                ? target.bs_date
+                : target.forensic_summary?.report_end,
+          assumptions: values(target),
+          via: quote.via,
+          scanAt: target.scan_at,
+          reportDate: target.report_date,
+          edited: !!(target.lab || target.edited),
+          historical: !!quote.historical,
+        }
+      : null
+  return { symbol, scan, report, reportError, work }
+}
+export type Sources = Awaited<ReturnType<typeof sources>>
 export async function detail(symbol: string) {
   const state = load(),
     rawTarget = find(state, symbol),
     quote = state.quotes[rawTarget.quote_code]
   if (!quote) throw Error('缺少价格，请先刷新行情')
   const ratings = loadExternalRatings()
-  const target =
-    !rawTarget.external_rating && ratings[rawTarget.symbol]
-      ? { ...rawTarget, external_rating: ratings[rawTarget.symbol] }
-      : rawTarget
-  const date = quote.historical ? target.report_date : state.generated_at.slice(0, 10) || undefined
-  let report = null,
-    reportError = ''
-  try {
-    report = await context(target.symbol)
-  } catch {
-    reportError = '无法读取关联报告，以下仅显示已保存的研究数据。'
-  }
-  const latestReportDate = report?.listing.analyzedAt?.slice(0, 10)
-  const ownDate = target.report_date || target.analyzed_at?.slice(0, 10) || ''
-  const report_updated = !!(latestReportDate && ownDate && latestReportDate > ownDate)
+  const target = ratings[rawTarget.symbol]
+    ? { ...rawTarget, external_rating: ratings[rawTarget.symbol] }
+    : rawTarget
+  const date = valuationDate(target, quote, state.generated_at)
+  const linked = await sources(target.symbol, state)
+  const report_updated = newerReport(target, linked.report?.listing.valuationGeneratedAt)
   const ah = target.ah_pair_code
     ? monitor(state).ah_arbitrage.find((a) => a.symbol === target.symbol)
     : undefined
@@ -127,9 +192,8 @@ export async function detail(symbol: string) {
     macro: state.macro,
     date,
     revision: state.revision,
-    sentinels: sentinels(target),
-    report,
-    reportError,
+    sentinels: sentinels(target, state.watches?.[target.symbol]),
+    ...linked,
     report_updated,
     ah,
   }
@@ -139,12 +203,7 @@ export function preview(symbol: string, changes: Changes, price?: number, plan?:
   const s = load(),
     t = applyPlan(find(s, symbol), changes, plan, s.macro),
     q = s.quotes[t.quote_code]
-  return evaluate(
-    t,
-    price ?? q?.price,
-    s.macro,
-    q?.historical ? t.report_date : s.generated_at.slice(0, 10) || undefined,
-  )
+  return evaluate(t, price ?? q?.price, s.macro, valuationDate(t, q, s.generated_at))
 }
 export function update(
   symbol: string,
@@ -158,13 +217,17 @@ export function update(
   s.custom = s.custom.filter((c) => c.symbol !== t.symbol)
   if (status === 'remove') {
     if (t.source === 'preset') throw Error('预置标的不可移除')
-    if (!t.overrides_preset) delete s.quotes[t.quote_code]
+    if (!t.overrides_preset) {
+      delete s.quotes[t.quote_code]
+      delete s.watches?.[t.symbol]
+    }
   } else {
     const q = s.quotes[t.quote_code]
     if (status === 'verified' && (!q || q.historical)) throw Error('请先刷新行情，再转入终审')
     const next = applyPlan(t, changes, plan, s.macro)
     s.custom.push({
       ...next,
+      edited: true,
       source: 'custom',
       review_status: status,
       verified_at: status === 'verified' ? now() : undefined,
@@ -172,13 +235,60 @@ export function update(
   }
   return commit(s, revision)
 }
-export const latestScan = () => read<Scan | null>('runs/latest_scan.json', null)
+export function latestScan(state = load()) {
+  const sheet = read<Scan | null>('runs/latest_scan.json', null)
+  if (!sheet) return null
+  const ratings = loadExternalRatings()
+  for (const row of [...sheet.passed, ...sheet.rejected]) {
+    row.symbol = symbolKey(row.symbol)
+    row.warnings ??= []
+    row.fail_reasons ??= []
+    row.indices ??= []
+    if (ratings[row.symbol]) row.external_rating = ratings[row.symbol]
+    if (
+      row.passed &&
+      !row.valuation_error &&
+      (row.pw_val == null ||
+        row.base_val == null ||
+        !row.valuation_date ||
+        !row.model_type ||
+        row.mos_pct == null ||
+        row.strict_perp_irr_pct == null)
+    ) {
+      // Rebuild the entire set together, keeping the original for audit. Never rewrite the snapshot.
+      const { base_val, pw_val, mos_pct, strict_perp_irr_pct } = row
+      if ([base_val, pw_val, mos_pct, strict_perp_irr_pct].some((n) => n != null))
+        row.prior = { base_val, pw_val, mos_pct, strict_perp_irr_pct }
+      Object.assign(row, scanFigures(row, sheet.macro || state.macro, sheet.generated_at))
+      row.rebuilt = true
+    }
+  }
+  if (sheet.passed.some((r) => r.rebuilt)) rankPassed(sheet.passed)
+  return sheet
+}
+export function fromScan(row: ScanRow, sheet: Scan, state: State) {
+  if (!row.passed || row.valuation_error) throw Error(row.valuation_error || '扫描未通过')
+  const target = scanTarget(row, sheet.macro || state.macro, sheet.generated_at)
+  if (target.market === 'CN' && !target.ah_pair_code) target.ah_pair_code = lookupAhPair(target.symbol)
+  if (row.external_rating) target.external_rating = row.external_rating
+  const at = sheet.generated_at.replace(' ', 'T')
+  const age = Date.now() - Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(at) ? at : at + '+08:00')
+  const quote: Quote = {
+    price: row.price,
+    change_pct: 0,
+    historical: !(age >= 0 && age < 86400000),
+    as_of: sheet.generated_at,
+    via: 'scan',
+  }
+  return { target, quote }
+}
 export async function prepare(raw: string, source: 'report' | 'scan' | 'live', state = load()) {
   const { symbol, quote_code, market } = ticker(raw)
   const ratings = loadExternalRatings()
   const attachMeta = (target: Target): Target => {
-    const ah = target.market === 'CN' && !target.ah_pair_code ? lookupAhPair(target.symbol) : target.ah_pair_code
-    const rating = target.external_rating || ratings[target.symbol]
+    const ah =
+      target.market === 'CN' && !target.ah_pair_code ? lookupAhPair(target.symbol) : target.ah_pair_code
+    const rating = ratings[target.symbol] || target.external_rating
     return {
       ...target,
       ...(ah ? { ah_pair_code: ah } : {}),
@@ -190,20 +300,21 @@ export async function prepare(raw: string, source: 'report' | 'scan' | 'live', s
     if (!item) throw Error('研究库未找到此标的')
     const target = attachMeta(fromReport(item.report))
     // Automatically fetch live quote when importing a report so the user does not have to manually refresh immediately.
-    const live = await getQuotes([quote_code]).catch(() => ({} as Record<string, Quote>))
-    const quote = live[quote_code] || { price: item.report.company.price, change_pct: 0, historical: true }
+    const live = await getQuotes([quote_code]).catch(() => ({}) as Record<string, Quote>)
+    const quote: Quote = live[quote_code] || {
+      price: item.report.company.price,
+      change_pct: 0,
+      historical: true,
+      via: 'report',
+      as_of: item.report.company.updatedAt,
+    }
     return { target, quote }
   }
   if (source === 'scan') {
-    const sheet = latestScan(),
+    const sheet = latestScan(state),
       row = sheet?.passed.find((r) => r.symbol === symbol)
     if (!row || !sheet) throw Error('该标的不在本次通过名单，请重新获取财报')
-    const target = attachMeta(buildTarget(row, row.name, row.sector || '', state.macro))
-    target.report_date = sheet.generated_at.slice(0, 10)
-    // Treat quotes from a scan completed within the last 24h as fresh rather than forcing a redundant refresh.
-    const scanTs = Date.parse(sheet.generated_at.replace(' ', 'T') + '+08:00')
-    const isFresh = Number.isFinite(scanTs) && Date.now() - scanTs < 24 * 3600000
-    return { target, quote: { price: row.price, change_pct: 0, historical: !isFresh } }
+    return fromScan(row, sheet, state)
   }
   const quote = (await getQuotes([quote_code]))[quote_code]
   if (!quote) throw Error('未获取到行情，请核对代码')
@@ -264,7 +375,7 @@ function updatePriceSentinels(t: Target, price: number): Target {
 export async function refresh() {
   const state = load()
   // Best-effort A/H pair auto-backfill for CN custom targets so dual-listed stocks get live arbitrage automatically.
-  const pairs = await ahPairs().catch(() => ({} as Record<string, string>))
+  const pairs = await ahPairs().catch(() => ({}) as Record<string, string>)
   const backfilledCustom = state.custom.map((t) => {
     if (t.market === 'CN' && !t.ah_pair_code) {
       const ah = lookupAhPair(t.symbol, pairs)
@@ -281,19 +392,44 @@ export async function refresh() {
     ),
   ]
   const [fetched, fx] = await Promise.all([getQuotes(codes), rates(state.macro)])
-  if (codes.length > 0 && !Object.keys(fetched).length)
-    throw Error('行情服务暂不可用，保留原快照')
+  if (codes.length > 0 && !Object.keys(fetched).length) throw Error('行情服务暂不可用，保留原快照')
   // Partial quote refresh: keep previous quotes for any delisted/suspended/missing tickers instead of failing all.
   const mergedQuotes = { ...state.quotes, ...fetched }
   const missing = codes.filter((k) => !fetched[k])
-  const warnings = [fx.warning, missing.length ? '部分代码未取到新价，沿用上次报价：' + missing.join('、') : ''].filter(
-    Boolean,
-  )
+  for (const code of missing) {
+    const old = state.quotes[code]
+    if (old && !old.as_of && !old.historical) mergedQuotes[code] = { ...old, as_of: state.generated_at }
+  }
+  const warnings = [
+    fx.warning,
+    missing.length ? '部分代码未取到新价，沿用上次报价：' + missing.join('、') : '',
+  ].filter(Boolean)
+  for (const t of targets(draftState).values()) {
+    const book = state.watches?.[t.symbol]
+    if (!book?.entries?.some((e) => priceMetric(e.rule) && !e.paused)) continue
+    const q = fetched[t.quote_code],
+      fs = t.forensic_summary
+    const shares = Number(fs?.diluted_shares_b),
+      ni = Number(fs?.ni_b),
+      bps = Number(fs?.bps)
+    const end = String(fs?.report_end ?? '').slice(0, 10)
+    if (!q || q.historical || !validDay(end) || end < plusDays(today(), -185)) continue
+    observeMetrics(
+      book,
+      {
+        ...(shares > 0 && ni > 0 ? { pe: round((q.price * shares) / ni, 1) } : {}),
+        ...(bps > 0 ? { pb: round(q.price / bps) } : {}),
+      },
+      now().slice(0, 10),
+      '行情',
+      '最新报价 / 财报基数 · ' + end,
+    )
+  }
   const updatedCustom = backfilledCustom.map((t) => {
     const q = fetched[t.quote_code]
     return q ? updatePriceSentinels(t, q.price) : t
   })
-  const manifestDates = await manifestDateMap()
+  const manifestDates = await manifestDateMap(state)
   return commit(
     {
       ...state,
@@ -311,30 +447,25 @@ export async function refresh() {
 // One-click batch import of top undervalued passed candidates from the latest scan (no paid LLM calls).
 export function addBatchFromScan(opts?: { symbols?: string[]; limit?: number }) {
   const state = load()
-  const sheet = latestScan()
+  const sheet = latestScan(state)
   if (!sheet?.passed.length) throw Error('尚无可用的扫描结果，请先运行财务扫描')
   const existing = targets(state)
   const ratings = loadExternalRatings()
-  const scanTs = Date.parse(sheet.generated_at.replace(' ', 'T') + '+08:00')
-  const isFresh = Number.isFinite(scanTs) && Date.now() - scanTs < 24 * 3600000
   const chosen = opts?.symbols?.length
-    ? sheet.passed.filter((r) => opts.symbols!.includes(r.symbol) && !existing.has(r.symbol))
+    ? sheet.passed.filter(
+        (r) => opts.symbols!.some((s) => symbolKey(s) === r.symbol) && !existing.has(r.symbol),
+      )
     : sheet.passed
-        .filter((r) => !existing.has(r.symbol) && (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0))
+        .filter(
+          (r) => !existing.has(r.symbol) && (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
+        )
         .slice(0, Math.max(1, Math.min(20, opts?.limit ?? 5)))
   const added: string[] = []
   for (const row of chosen) {
     try {
-      const target = buildTarget(row, row.name, row.sector || '', state.macro)
-      target.report_date = sheet.generated_at.slice(0, 10)
-      if (row.ah_pair_code) target.ah_pair_code = row.ah_pair_code
-      else if (target.market === 'CN') {
-        const ah = lookupAhPair(target.symbol)
-        if (ah) target.ah_pair_code = ah
-      }
-      if (ratings[target.symbol]) target.external_rating = ratings[target.symbol]
-      state.custom.push({ ...target, review_status: 'draft', source: 'custom', analyzed_at: now() })
-      state.quotes[target.quote_code] = { price: row.price, change_pct: 0, historical: !isFresh }
+      const { target, quote } = fromScan(row, sheet, state)
+      state.custom.push(target)
+      state.quotes[target.quote_code] = quote
       added.push(target.symbol)
     } catch {
       /* Skip malformed scan row */
@@ -346,32 +477,46 @@ export function addBatchFromScan(opts?: { symbols?: string[]; limit?: number }) 
 }
 
 // One-click sync a single target with the latest Xiheng strict DCF report, preserving memo, ratings, and review stage.
-export async function syncReport(rawSymbol: string) {
+export async function syncReport(rawSymbol: string, revision?: number) {
   const state = load()
+  if (revision !== undefined && state.revision !== revision) throw new Conflict('工作台已更新，请重新打开标的')
   const existing = find(state, rawSymbol)
   const item = await reportFor(existing.symbol)
   if (!item) throw Error('研究库未找到关联报告')
   const fresh = fromReport(item.report)
-  const live = await getQuotes([fresh.quote_code]).catch(() => ({} as Record<string, Quote>))
-  const quote = live[fresh.quote_code] || state.quotes[fresh.quote_code] || {
-    price: item.report.company.price,
-    change_pct: 0,
-    historical: true,
-  }
+  const live = await getQuotes([fresh.quote_code]).catch(() => ({}) as Record<string, Quote>)
+  const quote = live[fresh.quote_code] ||
+    (state.quotes[fresh.quote_code]?.historical ? undefined : state.quotes[fresh.quote_code]) || {
+      price: item.report.company.price,
+      change_pct: 0,
+      historical: true,
+      via: 'report' as const,
+      as_of: item.report.company.updatedAt,
+    }
   const merged: Target = {
     ...fresh,
+    ...(existing.lab || existing.edited
+      ? {
+          ai_wall: existing.ai_wall,
+          business_type: existing.business_type,
+          real_factor: existing.real_factor,
+          edited: true,
+        }
+      : {}),
+    forensic_summary: existing.forensic_summary,
+    financial_source: existing.financial_source,
     source: 'custom',
     review_status: quote.historical ? 'draft' : existing.review_status,
     analyst_memo: existing.analyst_memo,
     ah_pair_code: existing.ah_pair_code || (fresh.market === 'CN' ? lookupAhPair(fresh.symbol) : undefined),
-    external_rating: existing.external_rating || loadExternalRatings()[fresh.symbol],
+    external_rating: loadExternalRatings()[fresh.symbol] || existing.external_rating,
     analyzed_at: now(),
     verified_at: !quote.historical && existing.review_status === 'verified' ? now() : undefined,
   }
   state.custom = state.custom.filter((c) => c.symbol !== existing.symbol)
-  state.custom.push(merged)
+  state.custom.push(existing.lab ? applyPlan(merged, {}, existing.lab.plan, state.macro) : merged)
   state.quotes[merged.quote_code] = quote
-  const manifestDates = await manifestDateMap()
+  const manifestDates = await manifestDateMap(state)
   return commit(state, state.revision, { ratings: loadExternalRatings(), manifestDates })
 }
 
@@ -379,13 +524,13 @@ export async function syncReport(rawSymbol: string) {
 export async function syncAllReports() {
   const state = load()
   const existingMap = targets(state)
-  const manifest = await readManifest()
+  const manifest = await reportCatalog()
   const ratings = loadExternalRatings()
   const imported: string[] = []
   const updated: string[] = []
   const skipped: string[] = []
   const toQuote: string[] = []
-  const staged: { target: Target; fallbackPrice: number; isUpdate: boolean }[] = []
+  const staged: { target: Target; fallbackPrice: number; priceDate?: string; isUpdate: boolean }[] = []
 
   for (const listing of manifest.targets) {
     if (listing.dcfExpectedValue == null || !(listing.price && listing.price > 0)) continue
@@ -406,7 +551,12 @@ export async function syncAllReports() {
           if (ah) fresh.ah_pair_code = ah
         }
         if (ratings[fresh.symbol]) fresh.external_rating = ratings[fresh.symbol]
-        staged.push({ target: fresh, fallbackPrice: found.report.company.price, isUpdate: false })
+        staged.push({
+          target: fresh,
+          fallbackPrice: found.report.company.price,
+          priceDate: found.report.company.updatedAt,
+          isUpdate: false,
+        })
         toQuote.push(fresh.quote_code)
       } catch {
         skipped.push(sym)
@@ -414,13 +564,14 @@ export async function syncAllReports() {
       continue
     }
     // Only auto-update existing report-derived targets that have no manual Model Lab overrides.
-    const latestDate = listing.analyzedAt?.slice(0, 10) || ''
-    const ownDate = existing.report_date || existing.analyzed_at?.slice(0, 10) || ''
-    if (existing.report_symbol && latestDate && ownDate && latestDate > ownDate) {
-      const hasManualEdits =
-        !!existing.lab &&
-        Object.values(existing.lab.plan.inputs).some((obj) => Object.keys(obj).length > 0)
-      if (hasManualEdits) {
+    if (newerReport(existing, listing.valuationGeneratedAt)) {
+      if (
+        existing.lab ||
+        existing.edited ||
+        existing.review_status === 'verified' ||
+        existing.analyst_memo ||
+        !existing.report_generated_at
+      ) {
         skipped.push(sym)
         continue
       }
@@ -432,11 +583,15 @@ export async function syncAllReports() {
           target: {
             ...fresh,
             review_status: existing.review_status,
+            forensic_summary: existing.forensic_summary,
+            financial_source: existing.financial_source,
             analyst_memo: existing.analyst_memo,
-            ah_pair_code: existing.ah_pair_code || (fresh.market === 'CN' ? lookupAhPair(fresh.symbol) : undefined),
-            external_rating: existing.external_rating || ratings[fresh.symbol],
+            ah_pair_code:
+              existing.ah_pair_code || (fresh.market === 'CN' ? lookupAhPair(fresh.symbol) : undefined),
+            external_rating: ratings[fresh.symbol] || existing.external_rating,
           },
           fallbackPrice: found.report.company.price,
+          priceDate: found.report.company.updatedAt,
           isUpdate: true,
         })
         toQuote.push(fresh.quote_code)
@@ -454,11 +609,13 @@ export async function syncAllReports() {
       monitor: await monitorWithContext(),
     }
   }
-  const liveQuotes = await getQuotes(toQuote).catch(() => ({} as Record<string, Quote>))
+  const liveQuotes = await getQuotes(toQuote).catch(() => ({}) as Record<string, Quote>)
   for (const item of staged) {
     const q = liveQuotes[item.target.quote_code] ||
-      state.quotes[item.target.quote_code] || {
+      (state.quotes[item.target.quote_code]?.historical ? undefined : state.quotes[item.target.quote_code]) || {
         price: item.fallbackPrice,
+        via: 'report' as const,
+        as_of: item.priceDate,
         change_pct: 0,
         historical: true,
       }
@@ -473,7 +630,7 @@ export async function syncAllReports() {
     if (item.isUpdate) updated.push(item.target.symbol)
     else imported.push(item.target.symbol)
   }
-  const manifestDates = await manifestDateMap()
+  const manifestDates = await manifestDateMap(state)
   const report = commit(state, state.revision, { ratings, manifestDates })
   return { imported, updated, skipped, monitor: report }
 }
@@ -499,10 +656,14 @@ export async function refreshStaleFinancials(maxDays = 120) {
 }
 
 // Refresh live SEC/Eastmoney financial snapshot & auto_metric sentinels without altering manual valuation inputs.
-export async function refreshFinancials(rawSymbol: string) {
+export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
   const state = load()
   const existing = find(state, rawSymbol)
-  const q = state.quotes[existing.quote_code] || (await getQuotes([existing.quote_code]))[existing.quote_code]
+  const needsPrice =
+    watchOnly && state.watches?.[existing.symbol]?.entries?.some((e) => !e.paused && priceMetric(e.rule))
+  const q =
+    (!needsPrice && state.quotes[existing.quote_code]) ||
+    (await getQuotes([existing.quote_code]))[existing.quote_code]
   if (!q) throw Error('缺少价格，无法刷新财报')
   const snap = await financials(existing.symbol, q, {
     macro: state.macro,
@@ -510,16 +671,56 @@ export async function refreshFinancials(rawSymbol: string) {
     meta: { name: existing.name, sector: existing.sector },
   })
   if (!snap) throw Error('未获取到最新公开财报')
-  const fresh = buildTarget(snap, existing.name, existing.sector || '', state.macro)
-  const metricMap: Partial<Record<NonNullable<Target['sentinels'][number]['auto_metric']>, number | null>> = {
+  const source = snap.market === 'US' ? 'SEC' : '东方财富'
+  const metricMap: MetricMap = {
     pe: snap.pe,
     pb: 'pb' in snap ? snap.pb : null,
     opm_pct: snap.ebit_margin_pct,
     fcf_to_ni_pct: snap.fcf_to_ni_pct,
     nd_ebitda: snap.market === 'US' && 'broad_nd_ebitda' in snap ? snap.broad_nd_ebitda : snap.nd_ebitda,
     roe_pct: snap.roe_pct,
-    rote_pct: snap.equity_b > 0 ? round((snap.ni_b / Math.max(snap.equity_b - snap.goodwill_b, snap.equity_b * 0.45)) * 100, 1) : null,
+    rote_pct:
+      snap.equity_b > 0
+        ? round((snap.ni_b / Math.max(snap.equity_b - snap.goodwill_b, snap.equity_b * 0.45)) * 100, 1)
+        : null,
   }
+  const end = String(snap.report_end).slice(0, 10)
+  const book = state.watches?.[existing.symbol]
+  // Screening proxies (HK margins/cash flows, domestic median ROE, estimated EBITDA)
+  // must not independently confirm or dismiss a company-specific observation.
+  const equity = snap.equity_b
+  const tangible = equity - snap.goodwill_b
+  const aligned = String(snap.bs_date).slice(0, 10) === end
+  observeMetrics(
+    book,
+    {
+      opm_pct: snap.market === 'HK' ? null : metricMap.opm_pct,
+      fcf_to_ni_pct: snap.market === 'HK' ? null : metricMap.fcf_to_ni_pct,
+      nd_ebitda: snap.market === 'US' && aligned ? metricMap.nd_ebitda : null,
+      roe_pct: aligned && equity > 0 ? round((100 * snap.ni_b) / equity, 2) : null,
+      rote_pct: aligned && snap.market !== 'HK' && tangible > 0 ? round((100 * snap.ni_b) / tangible, 2) : null,
+    },
+    end,
+    '财报',
+    source,
+  )
+  if (watchOnly) {
+    if (needsPrice) {
+      const fresh = validDay(end) && end >= plusDays(today(), -185)
+      observeMetrics(
+        book,
+        {
+          pe: fresh && snap.pe && snap.pe > 0 ? snap.pe : null,
+          pb: fresh && metricMap.pb && metricMap.pb > 0 ? metricMap.pb : null,
+        },
+        today(),
+        '行情',
+        '最新报价 / 财报基数 · ' + end,
+      )
+    }
+    return commit(state, state.revision)
+  }
+  const fresh = buildTarget(snap, existing.name, existing.sector || '', state.macro)
   const updatedSentinels = existing.sentinels.map((s) => {
     const val = s.auto_metric ? metricMap[s.auto_metric] : undefined
     return typeof val === 'number' && Number.isFinite(val) ? { ...s, current: val } : s
@@ -528,6 +729,7 @@ export async function refreshFinancials(rawSymbol: string) {
     ...existing,
     source: 'custom',
     forensic_summary: fresh.forensic_summary,
+    financial_source: fresh.financial_source,
     sentinels: updatedSentinels,
     analyzed_at: now(),
   }
@@ -535,6 +737,30 @@ export async function refreshFinancials(rawSymbol: string) {
   state.custom.push(nextTarget)
   state.quotes[existing.quote_code] = q
   return commit(state, state.revision)
+}
+
+// Only opted-in, due automatic metrics. No AI or publishing in unattended work.
+export async function refreshDueWatches() {
+  const state = load()
+  const failed: string[] = []
+  for (const [symbol, book] of Object.entries(state.watches ?? {})) {
+    if (
+      !book.entries?.some(
+        (e) =>
+          !e.paused &&
+          e.rule.auto_metric &&
+          e.history[0]?.checked.slice(0, 10) !== today() &&
+          (priceMetric(e.rule) || ['待核实', '已到期'].includes(observation(e).status)),
+      )
+    )
+      continue
+    try {
+      await refreshFinancials(symbol, true)
+    } catch {
+      failed.push(symbol)
+    }
+  }
+  return failed
 }
 
 function parseCsvLine(line: string) {
@@ -635,18 +861,27 @@ export function forensicBriefFor(rawSymbol: string): string | undefined {
   try {
     const state = load()
     const target = targets(state).get(sym)
-    const scanRow = latestScan()?.passed.find((r) => r.symbol === sym) || latestScan()?.rejected.find((r) => r.symbol === sym)
-    const rating = target?.external_rating || loadExternalRatings()[sym]
+    const sheet = latestScan(state)
+    const scanRow = sheet?.passed.find((r) => r.symbol === sym) || sheet?.rejected.find((r) => r.symbol === sym)
+    const rating = loadExternalRatings()[sym] || target?.external_rating
     const parts: string[] = []
     if (target) {
       const fs = target.forensic_summary
       parts.push(
         `私人工作台已有记录：商业分型 ${target.business_type}，AI 防御 ${target.ai_wall}，因子 ${target.real_factor}` +
-          (fs ? `，财报期末 ${fs.report_end ?? '—'}（ROIC ${fs.roic_pct ?? '—'}%，ROE ${fs.roe_pct ?? '—'}%，EBIT率 ${fs.ebit_margin_pct ?? '—'}%，FCF/净利 ${fs.fcf_to_ni_pct ?? '—'}%，SBC/营收 ${fs.sbc_pct ?? '—'}%，净债/EBITDA ${fs.nd_ebitda ?? '—'}x）` : ''),
+          (fs
+            ? `，财报期末 ${fs.report_end ?? '—'}（ROIC ${fs.roic_pct ?? '—'}%，ROE ${fs.roe_pct ?? '—'}%，EBIT率 ${fs.ebit_margin_pct ?? '—'}%，FCF/净利 ${fs.fcf_to_ni_pct ?? '—'}%，SBC/营收 ${fs.sbc_pct ?? '—'}%，净债/EBITDA ${fs.nd_ebitda ?? '—'}x）`
+            : ''),
       )
       const notes = target.analysis_notes.filter((n) => /预警|周期|L2|负净资产|低谷/.test(n)).slice(0, 5)
       if (notes.length) parts.push('重点核查红旗：' + notes.join('；'))
-    } else if (scanRow) {
+    }
+    if (scanRow && sheet) {
+      parts.push(
+        '扫描时间 ' +
+          sheet.generated_at +
+          '，数据仅作历史对照，若与其他来源冲突应核实财报期、会计口径及币种，不混用异日价格。',
+      )
       parts.push(
         `公开财报初筛快照（${scanRow.report_end}）：ROIC ${scanRow.roic_pct ?? '—'}%，ROE ${scanRow.roe_pct ?? '—'}%，EBIT率 ${scanRow.ebit_margin_pct ?? '—'}%，FCF/净利 ${scanRow.fcf_to_ni_pct ?? '—'}%，净债/EBITDA ${scanRow.nd_ebitda ?? '—'}x，初筛${scanRow.passed ? '通过' : '未通过'}。`,
       )

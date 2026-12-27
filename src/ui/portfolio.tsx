@@ -13,27 +13,33 @@ import {
   Table,
   num,
   pct,
+  priceDay,
   type Admin,
   type Col,
   type Listing,
   type Open,
 } from './common.js'
-import { Gate, ops, businesses } from './research.js'
+import { figureColumns } from './comparison.js'
+import { WatchQueue } from './watch.js'
+import { Gate, businesses } from './research.js'
 
-type Props = { data: Monitor; open: Open }
-const tierLabels = { audited_preset: '精算', xiheng_report: '报告', auto_screen: '初筛' }
+type Props = { data: Monitor; open: Open; watch: Open }
+const tierLabels = { legacy: '历史研究', audited_preset: '精算', xiheng_report: '报告', auto_screen: '初筛' }
 export function Ladder({
   rows,
   open,
+  watch,
   compact = false,
   draft = false,
 }: {
   rows: Row[]
   open: Open
+  watch: Open
   compact?: boolean
   draft?: boolean
 }) {
   const [strict, setStrict] = useState(false)
+  const [extended, setExtended] = useState(false)
   const columns: Col<Row>[] = [
     [
       '标的',
@@ -43,6 +49,11 @@ export function Ladder({
           {!compact && (
             <div className="inline">
               <small className="badge">{tierLabels[r.evidence_tier]}</small>
+              {r.historical ? (
+                <small className="negative">历史价</small>
+              ) : (
+                r.quote_source !== 'scan' && <small>{pct(r.change_pct)}</small>
+              )}
               {r.external_rating && (
                 <small className="badge positive">
                   {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
@@ -60,39 +71,19 @@ export function Ladder({
       (r) => r.symbol,
     ],
     [draft ? '初筛结论' : '终审结论', (r) => <Gate v={r} />, (r) => r.draft_verdict || r.gate_status],
-    [
-      '价格',
-      (r) => (
-        <>
-          {r.currency} {num(r.price)}
-          {r.historical ? (
-            <small className="negative"> 历史价</small>
-          ) : (
-            !compact && <small className="company">{pct(r.change_pct)}</small>
-          )}
-        </>
-      ),
-      (r) => r.price,
-    ],
-    ['基准估值', (r) => num(r.base_val), (r) => r.base_val],
-    [
-      '安全边际',
-      (r) => <span className={r.mos_pct > 0 ? 'green' : ''}>{pct(r.mos_pct)}</span>,
-      (r) => r.mos_pct,
-    ],
-    [
-      '永续 IRR',
-      (r) => (
-        <b className={r.strict_perp_irr_pct > 10 ? 'green' : ''}>
-          {r.irr_bound}
-          {pct(r.strict_perp_irr_pct)}
-        </b>
-      ),
-      (r) => r.strict_perp_irr_pct,
-    ],
+    ...figureColumns<Row>((r) => (r.historical ? '历史 ' : '') + (priceDay(r.price_date) || '日期未知')),
     ['10Y IRR', (r) => pct(r.fixed_mult_irr_pct), (r) => r.fixed_mult_irr_pct],
   ]
   if (!compact)
+    columns.splice(1, 0, [
+      '跟踪',
+      (r) => (
+        <button className="link" onClick={() => watch(r.symbol)}>
+          观察
+        </button>
+      ),
+    ])
+  if (!compact && extended)
     columns.push(
       [
         '隐含 10Y 增速',
@@ -106,9 +97,9 @@ export function Ladder({
         ? ['预警', (r) => r.flag_count, (r) => r.flag_count]
         : ['G1 / G2 参考价', (r) => num(r.gate1_price) + ' / ' + num(r.gate2_price), (r) => r.gate2_price],
     )
-  if (!compact && !draft) {
-    columns.splice(1, 0, ['顺位', (r) => '#' + r.rank, (r) => r.rank])
-    columns.splice(8, 0, ['悲观回撤', (r) => pct(r.bear_downside_pct), (r) => r.bear_downside_pct])
+  if (!compact && extended && !draft) {
+    columns.push(['顺位', (r) => '#' + r.rank, (r) => r.rank])
+    columns.push(['悲观回撤', (r) => pct(r.bear_downside_pct), (r) => r.bear_downside_pct])
   }
   columns.push([
     '',
@@ -129,9 +120,14 @@ export function Ladder({
       columns={columns}
       filters={Object.fromEntries([...new Set(rows.map(status))].map((x) => [x, (r: Row) => status(r) === x]))}
       extra={
-        <button className="toggle" aria-pressed={strict} onClick={() => setStrict(!strict)}>
-          永续 IRR &gt; 10%
-        </button>
+        <>
+          <button className="toggle" aria-pressed={strict} onClick={() => setStrict(!strict)}>
+            基准隐含 IRR &gt; 10%
+          </button>
+          <button aria-pressed={extended} onClick={() => setExtended(!extended)}>
+            {extended ? '精简列' : '更多指标'}
+          </button>
+        </>
       }
       title={
         compact ? (
@@ -150,6 +146,7 @@ export function Ladder({
 export function Home({
   data: m,
   open,
+  watch,
   count,
   reports = [],
   admin,
@@ -171,10 +168,13 @@ export function Home({
   const metric = ten ? 'fixed_mult_irr_pct' : 'strict_perp_irr_pct'
   const top = [...m.ranked].sort((a, b) => b[metric] - a[metric]).slice(0, 8)
   const max = Math.max(15, Math.ceil(Math.max(...top.map((t) => t[metric])) / 5) * 5)
-  const alerts = m.sentinels.filter((s) => s.breached)
+  const alerts = m.observations.filter((s) => s.breached).sort((a, b) => a.priority.localeCompare(b.priority))
+  const pending = m.observations.filter((s) => ['待核实', '已到期'].includes(s.status))
   const allRows = [...m.ranked, ...m.draft_ranked]
-  const existingSet = new Set(allRows.map((r) => r.symbol))
-  const buyZone = m.ranked.filter((r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER')
+  const existingSet = new Set(m.watchTargets.map((r) => r.symbol))
+  const buyZone = m.ranked.filter(
+    (r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER',
+  )
   const unimportedReports = reports.filter((r) => convertible(r) && !existingSet.has(symbolKey(r.symbol)))
   const updatedReports = allRows.filter((r) => r.report_updated)
   const staleRows = allRows.filter((r) => r.staleness_days != null && r.staleness_days > 120)
@@ -199,7 +199,7 @@ export function Home({
     ['library', '析衡报告', BookOpen, count],
     ['draft', '待核验候选', ClipboardList, m.draft_ranked.length],
     ['verified', '终审标的', TrendingUp, m.ranked.length],
-    ['risk', '哨兵触发', ShieldAlert, alerts.length],
+    ['risk', '观察触发', ShieldAlert, alerts.length],
   ] as const
   return (
     <>
@@ -219,8 +219,7 @@ export function Home({
         <div className="between wrap">
           <div className="inline">
             <Zap size={16} />
-            <h2>今日自动化待办</h2>
-            <small className="muted">自动聚合买点、同步与风控，减少逐页翻查</small>
+            <h2>今日待办</h2>
           </div>
           <div className="inline">
             {(unimportedReports.length > 0 || updatedReports.length > 0) && (
@@ -269,7 +268,9 @@ export function Home({
                 disabled={!!autoBusy}
                 onClick={() =>
                   runAuto('导入低估候选…', async () => {
-                    const r = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', { limit: 5 })
+                    const r = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', {
+                      limit: 5,
+                    })
                     onMonitor?.(r.monitor, `已一键导入 ${r.added.length} 只低估候选：${r.added.join('、')}`)
                   })
                 }
@@ -285,8 +286,9 @@ export function Home({
           {buyZone.length > 0 ? (
             buyZone.slice(0, 5).map((r) => (
               <button key={r.symbol} onClick={() => open(r.symbol)}>
-                <b className="green">{r.gate_status === 'GATE_2_ADD_CORE' ? 'G2' : 'G1'}</b> {r.symbol}{' '}
-                MoS {pct(r.mos_pct)} · IRR {pct(r.strict_perp_irr_pct)}
+                <b className="green">{r.gate_status === 'GATE_2_ADD_CORE' ? 'G2' : 'G1'}</b> {r.symbol} MoS{' '}
+                {pct(r.mos_pct)} · IRR {r.irr_bound}
+                {pct(r.strict_perp_irr_pct)}
               </button>
             ))
           ) : (
@@ -304,7 +306,7 @@ export function Home({
           <div className="between">
             <h2>终审回报排名</h2>
             <div className="segments">
-              {['永续 IRR', '10Y IRR'].map((x, i) => (
+              {['基准隐含 IRR', '10Y IRR'].map((x, i) => (
                 <button key={i} aria-pressed={!!i === ten} onClick={() => setTen(!!i)}>
                   {x}
                 </button>
@@ -356,21 +358,25 @@ export function Home({
           <div className="between">
             <h2>优先复核</h2>
             <a className="link" href="#risk">
-              风险监控
+              观察与证伪
               <ChevronRight />
             </a>
           </div>
+          {pending.length > 0 && (
+            <a className="link" href="#risk">
+              {pending.length} 项到期或待核实 →
+            </a>
+          )}
           {alerts.slice(0, 3).map((s) => (
-            <button className="warning" key={s.sentinel_id} onClick={() => open(s.symbol)}>
+            <button className="warning" key={s.sentinel_id} onClick={() => watch(s.symbol)}>
               <span>
                 <b className="negative">{s.priority}</b>
                 {s.symbol}
               </span>
-              <span>{s.metric}</span>
+              <span>{s.condition}</span>
               <span>
-                当前 {s.current}
-                {s.unit} · 触发 {ops[s.op]} {s.threshold}
-                {s.unit}
+                {s.stage === 'verified' ? '终审' : '候选'} ·{' '}
+                {s.current != null ? s.current + s.unit : '事件触发'}
               </span>
               <ChevronRight />
             </button>
@@ -381,10 +387,12 @@ export function Home({
               {w}
             </a>
           ))}
-          {!alerts.length && !m.factor_audit.warnings.length && <p className="green">当前无触发项</p>}
+          {!alerts.length && !pending.length && !m.factor_audit.warnings.length && (
+            <p className="green">当前无触发项</p>
+          )}
         </div>
       </div>
-      <Ladder rows={m.ranked.slice(0, 5)} open={open} compact />
+      <Ladder rows={m.ranked.slice(0, 5)} open={open} watch={watch} compact />
       <div className="card padded">
         <div className="between">
           <h2>候选待核验</h2>
@@ -404,105 +412,86 @@ export function Home({
     </>
   )
 }
-export function Risk({ data: m, open }: Props) {
+export function Risk({ data: m, open, watch }: Props) {
   const cap = m.factor_audit.max_single_real_factor_pct
   return (
     <>
-      <div className="risk-grid">
-        <div className="card padded">
-          <h2>宏观因子与持仓集中度</h2>
-          <p className="muted">
-            根据终审 Gate 1 / 2 的 5 / 10 份示意权重计算，因子上限 {cap}% · 单股上限{' '}
-            {m.factor_audit.max_single_stock_cost_pct}% · 前三合计上限 {m.factor_audit.max_top3_pct}%。
-          </p>
-          {m.factor_audit.actionable_count > 0 && (
-            <p>
-              达门槛 {m.factor_audit.actionable_count} 只 · 单股最高{' '}
-              <b>{pct(m.factor_audit.max_single_share_pct)}</b> · 前三大合计{' '}
-              <b>{pct(m.factor_audit.top3_share_pct)}</b>
+      <WatchQueue data={m} watch={watch} />
+      <details className="risk-extras" open={!!m.factor_audit.warnings.length}>
+        <summary>
+          组合集中度与 A/H 比价{' '}
+          {m.factor_audit.warnings.length > 0 && ' · ' + m.factor_audit.warnings.length + ' 项预警'}
+        </summary>
+        <div className="risk-grid">
+          <div className="card padded">
+            <h2>宏观因子与持仓集中度</h2>
+            <p className="muted">
+              根据终审 Gate 1 / 2 的 5 / 10 份示意权重计算，因子上限 {cap}% · 单股上限{' '}
+              {m.factor_audit.max_single_stock_cost_pct}% · 前三合计上限 {m.factor_audit.max_top3_pct}%。
             </p>
-          )}
-          {m.factor_audit.warnings.map((w) => (
-            <p key={w} className="callout danger">
-              {w}
-            </p>
-          ))}
-          {!m.factor_audit.factors.length && <p>暂无达到门槛的标的</p>}
-          {m.factor_audit.factors.map((f) => (
-            <div key={f.real_factor} className="factor">
-              <div className="between">
-                {f.real_factor}
-                <b className={f.breached ? 'negative' : 'green'}>{pct(f.indicative_share_pct)}</b>
-              </div>
-              <div className="track">
-                <i
-                  style={{
-                    width: f.indicative_share_pct + '%',
-                    background: f.breached ? 'var(--red)' : undefined,
-                  }}
-                />
-                <em style={{ left: cap + '%' }} />
-              </div>
-              {f.symbols.map((s) => (
-                <button key={s} className="link" onClick={() => open(s)}>
-                  {s}
-                </button>
-              ))}
-            </div>
-          ))}
-        </div>
-        <div className="card padded">
-          <h2>A/H 税后比价</h2>
-          <p className="muted">港币兑人民币 {m.macro.hkd_cny} · 按股息税差估算</p>
-          {!m.ah_arbitrage.length && <p>暂无可比较的行情</p>}
-          {m.ah_arbitrage.map((a) => (
-            <div className="pair" key={a.symbol}>
-              <div className="between">
-                <button className="link" onClick={() => open(a.symbol)}>
-                  {a.name} · {a.symbol}
-                </button>
-                <div className="inline">
-                  <span className="badge">{a.review_status === 'verified' ? '终审' : '候选'}</span>
-                  <b>H 股折价 {pct(a.h_discount_pct)}</b>
+            {m.factor_audit.actionable_count > 0 && (
+              <p>
+                达门槛 {m.factor_audit.actionable_count} 只 · 单股最高{' '}
+                <b>{pct(m.factor_audit.max_single_share_pct)}</b> · 前三大合计{' '}
+                <b>{pct(m.factor_audit.top3_share_pct)}</b>
+              </p>
+            )}
+            {m.factor_audit.warnings.map((w) => (
+              <p key={w} className="callout danger">
+                {w}
+              </p>
+            ))}
+            {!m.factor_audit.factors.length && <p>暂无达到门槛的标的</p>}
+            {m.factor_audit.factors.map((f) => (
+              <div key={f.real_factor} className="factor">
+                <div className="between">
+                  {f.real_factor}
+                  <b className={f.breached ? 'negative' : 'green'}>{pct(f.indicative_share_pct)}</b>
                 </div>
+                <div className="track">
+                  <i
+                    style={{
+                      width: f.indicative_share_pct + '%',
+                      background: f.breached ? 'var(--red)' : undefined,
+                    }}
+                  />
+                  <em style={{ left: cap + '%' }} />
+                </div>
+                {f.symbols.map((s) => (
+                  <button key={s} className="link" onClick={() => open(s)}>
+                    {s}
+                  </button>
+                ))}
               </div>
-              <p>
-                ¥ {num(a.a_price_cny)} / HK$ {num(a.h_price_hkd)} · 股息率 {pct(a.dividend_yield_pct)}
-              </p>
-              <p>
-                {a.connect_recommendation} · 平衡点 {pct(a.connect_breakeven_disc_pct)}
-              </p>
-              {a.offshore_recommendation}
-            </div>
-          ))}
-        </div>
-      </div>
-      <Table
-        id="risk-table"
-        rows={[...m.sentinels].sort((a, b) => Number(b.breached) - Number(a.breached))}
-        rowKey={(r) => r.symbol + r.sentinel_id}
-        filters={{ 已触发: (r) => r.breached, P0: (r) => r.priority === 'P0' }}
-        title={
-          <div className="head">
-            <h2>证伪哨兵</h2>
-            <small>基于研究快照，行情刷新不更新财报</small>
+            ))}
           </div>
-        }
-        columns={[
-          ['标的', (r) => <Stock item={r} open={open} />, (r) => r.symbol],
-          ['级别', (r) => r.priority, (r) => r.priority],
-          ['指标', (r) => r.metric],
-          ['当前', (r) => r.current + r.unit],
-          ['触发条件', (r) => ops[r.op] + ' ' + r.threshold + r.unit],
-          [
-            '状态',
-            (r) => (
-              <span className={'badge ' + (r.breached ? 'danger' : '')}>{r.breached ? '已触发' : '正常'}</span>
-            ),
-          ],
-          ['复核事项', (r) => r.action],
-        ]}
-      />
+          <div className="card padded">
+            <h2>A/H 税后比价</h2>
+            <p className="muted">港币兑人民币 {m.macro.hkd_cny} · 按股息税差估算</p>
+            {!m.ah_arbitrage.length && <p>暂无可比较的行情</p>}
+            {m.ah_arbitrage.map((a) => (
+              <div className="pair" key={a.symbol}>
+                <div className="between">
+                  <button className="link" onClick={() => open(a.symbol)}>
+                    {a.name} · {a.symbol}
+                  </button>
+                  <div className="inline">
+                    <span className="badge">{a.review_status === 'verified' ? '终审' : '候选'}</span>
+                    <b>H 股折价 {pct(a.h_discount_pct)}</b>
+                  </div>
+                </div>
+                <p>
+                  ¥ {num(a.a_price_cny)} / HK$ {num(a.h_price_hkd)} · 股息率 {pct(a.dividend_yield_pct)}
+                </p>
+                <p>
+                  {a.connect_recommendation} · 平衡点 {pct(a.connect_breakeven_disc_pct)}
+                </p>
+                {a.offshore_recommendation}
+              </div>
+            ))}
+          </div>
+        </div>
+      </details>
     </>
   )
 }

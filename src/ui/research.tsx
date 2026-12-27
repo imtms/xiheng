@@ -1,3 +1,4 @@
+import { Comparison as SourceComparison, Evidence, Fact } from './comparison.js'
 import { useEffect, useRef, useState } from 'react'
 import type { Changes } from '../screener/calibration.js'
 import { applyPlan, planFor, selected } from '../screener/lab.js'
@@ -7,7 +8,7 @@ import { gateNames, evaluate, type Evaluation } from '../screener/valuation.js'
 import type { Detail } from '../screener/service.js'
 import type { Monitor } from '../screener/portfolio.js'
 import type { TechnicalSnapshot } from '../screener/market.js'
-import { api, errorText, num, pct, Modal, Preview, date, type Saved } from './common.js'
+import { api, convertible, errorText, num, pct, Modal, Preview, date, priceDay, type Saved } from './common.js'
 
 export const businesses = { cash_cow: '现金牛', cyclical_leader: '周期龙头', compounder: '复利型' }
 export function Gate({ v }: { v: Evaluation }) {
@@ -52,11 +53,11 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
           <b>{num(v.pw_val)}</b>
         </div>
         <div className="between">
-          <span>安全边际</span>
+          <span>基准安全边际</span>
           <b>{pct(v.mos_pct)}</b>
         </div>
         <div className="between">
-          <span>永续 IRR</span>
+          <span>基准隐含 IRR</span>
           <b>
             {v.irr_bound}
             {pct(v.strict_perp_irr_pct)}
@@ -91,17 +92,27 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
         </div>
       </div>
       <small>
-        调整前基准 {num(original.base_val)} · 永续 IRR {original.irr_bound}
+        调整前基准 {num(original.base_val)} · 基准隐含 IRR {original.irr_bound}
         {pct(original.strict_perp_irr_pct)}
       </small>
       <p>
         Gate 1 参考价 {num(v.gate1_price)}　Gate 2 参考价 {num(v.gate2_price)}
       </p>
-      <small>参考价仅考虑安全边际和永续 IRR。最终结论还受商业模式、AI 防御和十年回报约束。</small>
+      <small>参考价仅考虑安全边际和基准隐含 IRR。最终结论还受商业模式、AI 防御和十年回报约束。</small>
     </>
   )
 }
-export function Research({ detail: d, close, saved }: { detail: Detail; close: () => void; saved: Saved }) {
+export function Research({
+  detail: d,
+  close,
+  saved,
+  watch,
+}: {
+  watch: (symbol: string) => void
+  detail: Detail
+  close: () => void
+  saved: Saved
+}) {
   const { target: t, quote, report } = d,
     verified = t.review_status === 'verified'
   const [step, setStep] = useState(0),
@@ -147,11 +158,18 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
     }
   }
   async function syncLatestReport() {
-    if (busy) return
+    const impact = t.lab ? '重新应用已保存的模型参数。' : '旧版模型没有独立参数记录，原数值假设会被替换。'
+    if (
+      busy ||
+      !confirm('采用最新报告作为建模依据。' + impact + '未保存的修改会丢失，已管理的观察清单保留。继续？')
+    )
+      return
     setBusy(true)
     setActionMsg('正在同步最新析衡报告估值与哨兵…')
     try {
-      const next = await api<Monitor>('target/' + encodeURIComponent(t.symbol) + '/sync-report', {})
+      const next = await api<Monitor>('target/' + encodeURIComponent(t.symbol) + '/sync-report', {
+        revision: d.revision,
+      })
       saved(next, t.symbol + ' 已同步最新析衡报告（保留备忘与外部评级）')
     } catch (e) {
       setActionMsg(errorText(e))
@@ -227,7 +245,9 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
     if (
       remove &&
       !confirm(
-        t.overrides_preset ? '放弃自定义校准并恢复预置参数？' : '从私人研究中移除此标的？析衡原报告会保留。',
+        t.overrides_preset
+          ? '放弃自定义校准并恢复预置参数？'
+          : '移除此标的及其私人观察记录？析衡原报告会保留。',
       )
     )
       return
@@ -286,16 +306,22 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
       <div className="workbench">
         <section id="editor" ref={editor}>
           {d.reportError && <p className="callout watch">{d.reportError}</p>}
-          {d.report_updated && (
+          {d.report_updated && report && convertible(report.listing) && (
             <div className="callout watch between wrap">
-              <span>关联的析衡深度报告已于 {date(report?.listing.analyzedAt)} 更新，建议同步最新估值与 KPI。</span>
+              <span>
+                关联的析衡深度报告已于 {date(report.listing.valuationGeneratedAt)} 更新，建议同步最新估值与
+                KPI。
+              </span>
               <button className="primary" disabled={busy} onClick={syncLatestReport}>
                 一键同步最新报告
               </button>
             </div>
           )}
           {quote.historical && (
-            <p className="callout watch">历史价格 · {t.report_date}。请保存草稿并刷新行情后再转入终审。</p>
+            <p className="callout watch">
+              历史价格 · {priceDay(quote.as_of) || '日期未知'}
+              。请保存草稿并刷新行情后再转入终审。
+            </p>
           )}
           {step === 0 ? (
             <>
@@ -319,6 +345,25 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
               <p>
                 {t.real_factor} · AI 防御 {t.ai_wall} · {t.currency} {num(quote.price)}
               </p>
+              <details className="source-details">
+                <summary>
+                  来源对照 ·{' '}
+                  {['工作台', d.report && 'AI 报告', d.scan && '市场扫描'].filter(Boolean).join(' / ')}
+                </summary>
+                <SourceComparison data={d} />
+                {t.report_symbol &&
+                  !t.report_generated_at &&
+                  !d.report_updated &&
+                  report &&
+                  convertible(report.listing) && (
+                    <div className="callout watch between wrap">
+                      <span>旧版导入未记录估值版本。可手动改用当前报告。</span>
+                      <button type="button" disabled={busy} onClick={syncLatestReport}>
+                        重新带入报告
+                      </button>
+                    </div>
+                  )}
+              </details>
               {t.external_rating && (
                 <p className="callout positive">
                   外部评级（{t.external_rating.source}）：
@@ -328,50 +373,64 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
                 </p>
               )}
               {actionMsg && <p className="callout watch">{actionMsg}</p>}
-              <div className="between">
-                <h3>右侧与资金面核查</h3>
-                <button className="link" disabled={techLoading} onClick={() => loadTechnical(true)}>
-                  {techLoading ? '刷新中…' : tech ? '强制刷新' : '拉取趋势与量价'}
-                </button>
-              </div>
-              {tech && (
-                <div className="callout watch">
-                  <b>
-                    {tech.trend_regime} · {tech.flow_signal}
-                  </b>
-                  <p>
-                    MA50 {num(tech.ma50)}（{pct(tech.price_vs_ma50_pct)}）· MA200 {num(tech.ma200)}（
-                    {pct(tech.price_vs_ma200_pct)}）· RSI14 {num(tech.rsi14, 1)} · 52W 回撤{' '}
-                    {pct(tech.drawdown_52w_pct)}
-                  </p>
-                  <p>
-                    20日涨跌量比 {num(tech.up_down_vol_ratio_20d)}
-                    {tech.put_call_vol_ratio != null ? ` · 期权 P/C 成交比 ${tech.put_call_vol_ratio}` : ''}
-                    {tech.put_call_oi_ratio != null ? ` · OI 比 ${tech.put_call_oi_ratio}` : ''}
-                  </p>
-                  <small>{tech.timing_note}</small>
+              <details>
+                <summary>趋势与资金面</summary>
+                <div className="between">
+                  <button className="link" disabled={techLoading} onClick={() => loadTechnical(true)}>
+                    {techLoading ? '刷新中…' : tech ? '强制刷新' : '拉取趋势与量价'}
+                  </button>
                 </div>
-              )}
+                {tech && (
+                  <div className="callout watch">
+                    <b>
+                      {tech.trend_regime} · {tech.flow_signal}
+                    </b>
+                    <p>
+                      MA50 {num(tech.ma50)}（{pct(tech.price_vs_ma50_pct)}）· MA200 {num(tech.ma200)}（
+                      {pct(tech.price_vs_ma200_pct)}）· RSI14 {num(tech.rsi14, 1)} · 52W 回撤{' '}
+                      {pct(tech.drawdown_52w_pct)}
+                    </p>
+                    <p>
+                      20日涨跌量比 {num(tech.up_down_vol_ratio_20d)}
+                      {tech.put_call_vol_ratio != null ? ` · 期权 P/C 成交比 ${tech.put_call_vol_ratio}` : ''}
+                      {tech.put_call_oi_ratio != null ? ` · OI 比 ${tech.put_call_oi_ratio}` : ''}
+                    </p>
+                    <small>{tech.timing_note}</small>
+                  </div>
+                )}
+              </details>
               {d.ah && (
                 <p className="callout positive">
                   H 股折价 {pct(d.ah.h_discount_pct)} · 港股通平衡点 {pct(d.ah.connect_breakeven_disc_pct)} ·{' '}
                   {d.ah.connect_recommendation}
                 </p>
               )}
-              {d.sentinels
-                .filter((s) => s.breached)
-                .map((s) => (
-                  <p key={s.sentinel_id} className="callout danger">
-                    {s.priority} · {s.metric} 已触发，{s.action}
-                  </p>
-                ))}
+              <button
+                className="watch-entry between"
+                disabled={busy}
+                onClick={() => {
+                  if (!(edited.length + edits.length) || confirm('放弃未保存的校准并打开观察清单？')) {
+                    close()
+                    watch(t.symbol)
+                  }
+                }}
+              >
+                <b>观察与证伪</b>
+                <span>
+                  {d.sentinels.filter((s) => s.breached).length} 触发 ·{' '}
+                  {d.sentinels.filter((s) => ['待核实', '已到期'].includes(s.status)).length} 待复核 →
+                </span>
+              </button>
               {t.analyst_memo && <p className="callout positive">{t.analyst_memo}</p>}
               {t.analysis_notes.length > 0 && (
-                <ul>
-                  {t.analysis_notes.map((n, i) => (
-                    <li key={i}>{n}</li>
-                  ))}
-                </ul>
+                <details>
+                  <summary>研究笔记与预警 · {t.analysis_notes.length}</summary>
+                  <ul>
+                    {t.analysis_notes.map((n, i) => (
+                      <li key={i}>{n}</li>
+                    ))}
+                  </ul>
+                </details>
               )}
               {t.forensic_summary && (
                 <details>
@@ -380,25 +439,27 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
                     {t.forensic_summary.roe_pct ?? '—'}%
                   </summary>
                   {Object.entries(t.forensic_summary).map(([k, x]) => (
-                    <div key={k} className="between">
-                      <small>{k}</small>
-                      {x ?? '—'}
-                    </div>
+                    <Fact key={k} field={k} value={x} currency={t.currency} />
                   ))}
                 </details>
               )}
               {report && (
                 <>
                   <h3>析衡报告 · {date(report.listing.analyzedAt)}</h3>
-                  <p>
-                    分析价 {num(report.listing.price)} · 严格 DCF 加权值 {num(report.listing.dcfExpectedValue)}{' '}
-                    · 隐含 IRR {pct(report.listing.dcfImpliedIrr)}
-                  </p>
+                  {report.thesis && (
+                    <p>
+                      <Evidence text={report.thesis} />
+                    </p>
+                  )}
                   {report.research.map((r, i) => (
                     <details key={i}>
                       <summary>{r.title}</summary>
-                      <p>{r.conclusion}</p>
-                      <p className="negative">{r.risk}</p>
+                      <p>
+                        <Evidence text={r.conclusion} />
+                      </p>
+                      <p className="negative">
+                        <Evidence text={r.risk} />
+                      </p>
                     </details>
                   ))}
                   {!!report.auditWarnings.length && (
@@ -411,20 +472,6 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
                   )}
                 </>
               )}
-              <h3>证伪哨兵 · {d.sentinels.length}</h3>
-              {d.sentinels.map((s) => (
-                <article key={s.sentinel_id}>
-                  <b className={s.breached ? 'negative' : ''}>
-                    {s.priority} · {s.metric} · {s.breached ? '已触发' : '正常'}
-                  </b>
-                  <p>
-                    {s.current}
-                    {s.unit}　触发条件 {ops[s.op]} {s.threshold}
-                    {s.unit}
-                  </p>
-                  {s.action}
-                </article>
-              ))}
             </>
           ) : step === 1 ? (
             <>
@@ -631,4 +678,3 @@ export function Research({ detail: d, close, saved }: { detail: Detail; close: (
     </Modal>
   )
 }
-export const ops = { lt: '<', lte: '≤', gt: '>', gte: '≥' }

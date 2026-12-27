@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import { calibrate } from '../src/screener/calibration.js'
-import { fallbackMacro, ticker } from '../src/screener/model.js'
+import { fallbackMacro, symbolKey, ticker } from '../src/screener/model.js'
 import { evaluate } from '../src/screener/valuation.js'
-import { audit, initial, monitor, presets } from '../src/screener/portfolio.js'
+import { audit, initial, monitor, newerReport, presets, valuationDate } from '../src/screener/portfolio.js'
 import { alerts } from '../src/screener/bark.js'
 import {
   cnQuickStage0,
@@ -67,6 +67,10 @@ test('draft overrides are excluded from exposure, sentinels, and deduplicated Ba
   assert.ok(!JSON.stringify(alerts(draft, true, previous).alerts).includes('LII'))
 })
 test('quotes, identifiers and SEC alternate-tag recency', () => {
+  assert.equal(symbolKey('600519.SS'), symbolKey('600519.SH'))
+  assert.equal(symbolKey('00700.HK'), symbolKey('0700.HK'))
+  assert.equal(symbolKey('BRK.B'), symbolKey('BRK-B'))
+  assert.notEqual(symbolKey('000333.SZ'), symbolKey('0300.HK'))
   assert.equal(ticker('600000').symbol, '600000.SH')
   assert.equal(ticker('BRK-B').quote_code, 'usBRK.B')
   assert.throws(() => ticker('../bad'))
@@ -77,6 +81,22 @@ test('quotes, identifiers and SEC alternate-tag recency', () => {
     instant({ old: fact('2025-10-01', 2), fresh: fact('2026-02-01', 4) }, ['old', 'fresh']).amount,
     4,
   )
+})
+
+test('report versions and valuation dates are independent of the batch refresh timestamp', () => {
+  const t = {
+    ...preset('LII'),
+    report_symbol: 'LII',
+    report_date: '2026-12-01',
+    report_generated_at: '2026-12-01T01:00:00Z',
+  }
+  const q = { price: 100, change_pct: 0, as_of: '2026-12-03 09:00:00' }
+  assert.equal(valuationDate(t, q, '2026-12-05'), '2026-12-03')
+  assert.equal(valuationDate(t, { ...q, historical: true, via: 'scan' }, '2026-12-05'), '2026-12-03')
+  assert.equal(valuationDate(t, { ...q, historical: true, via: 'report' }, '2026-12-05'), '2026-12-01')
+  assert.equal(newerReport(t, t.report_generated_at), false)
+  assert.equal(newerReport(t, '2026-12-01T02:00:00Z'), true)
+  assert.equal(newerReport({ ...t, report_symbol: undefined }, '2026-12-04'), false)
 })
 
 const fySeries = (vals: number[], unit = 'USD', form = '10-K') => ({
@@ -429,4 +449,3 @@ test('P2 & P3: Reverse-DCF implied 10Y growth, OE anchor consistency, Morningsta
   assert.ok(firstAlerts.alerts.some((a) => a.title.includes('复核到期')))
   assert.equal(alerts(rep, false, firstAlerts.next, extra).alerts.length, 0)
 })
-

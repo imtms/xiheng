@@ -16,16 +16,19 @@ export const ai = z.enum(['L0', 'L1', 'L2', 'L3'])
 export const stage = z.enum(['draft', 'verified'])
 const n = z.number(),
   positive = n.positive()
+export const priority = z.enum(['P0', 'P1', 'P2'])
+export const operator = z.enum(['lt', 'lte', 'gt', 'gte'])
+export const autoMetric = z.enum(['pe', 'pb', 'opm_pct', 'fcf_to_ni_pct', 'nd_ebitda', 'roe_pct', 'rote_pct'])
 const sentinel = z.object({
   id: z.string(),
   name: z.string(),
-  priority: z.enum(['P0', 'P1']),
-  op: z.enum(['lt', 'lte', 'gt', 'gte']),
+  priority,
+  op: operator,
   current: n,
   threshold: n,
   unit: z.string(),
   action: z.string(),
-  auto_metric: z.enum(['pe', 'pb', 'opm_pct', 'fcf_to_ni_pct', 'nd_ebitda', 'roe_pct', 'rote_pct']).optional(),
+  auto_metric: autoMetric.optional(),
 })
 export type Sentinel = z.infer<typeof sentinel>
 export const externalRatingSchema = z.object({
@@ -36,7 +39,7 @@ export const externalRatingSchema = z.object({
   updated_at: z.string().optional(),
 })
 export type ExternalRating = z.infer<typeof externalRatingSchema>
-export const evidenceTier = z.enum(['audited_preset', 'xiheng_report', 'auto_screen'])
+export const evidenceTier = z.enum(['audited_preset', 'xiheng_report', 'auto_screen', 'legacy'])
 export type EvidenceTier = z.infer<typeof evidenceTier>
 export const modelNames = {
   fcff_dcf: '企业自由现金流',
@@ -88,6 +91,9 @@ export const common = z.object({
   sector: z.string().optional(),
   report_symbol: z.string().optional(),
   report_date: z.string().optional(),
+  report_generated_at: z.string().optional(),
+  scan_at: z.string().optional(),
+  edited: z.boolean().optional(),
 })
 const scenarios = <T extends z.ZodType>(s: T) => z.object({ bear: s, base: s, bull: s })
 const projection = z.array(n).length(10)
@@ -137,6 +143,18 @@ export const economics = z.discriminatedUnion('model_type', [
   z.object({
     model_type: z.literal('fcff_dcf'),
     base_rev: positive,
+    published: z
+      .object({
+        date: z.string(),
+        price: positive,
+        bear: n,
+        base: n,
+        bull: n,
+        weighted: n.nullable(),
+        irr: n.nullable(),
+        growth: n.nullable(),
+      })
+      .optional(),
     dist_oe0: n,
     fixed_g10: n,
     one_time_buyback_cash: n.optional(),
@@ -183,12 +201,15 @@ export const quoteSchema = z.object({
   total_mcap_b: positive.nullish(),
   name: z.string().optional(),
   historical: z.boolean().optional(),
+  as_of: z.string().optional(),
+  via: z.enum(['scan', 'report', 'market']).optional(),
 })
 export type Quote = z.infer<typeof quoteSchema>
 export function ticker(raw: string) {
   const text = raw
     .trim()
     .toUpperCase()
+    .replace(/^(\d{6})\.SS$/, '$1.SH')
     .replace(/^(SH|SZ|BJ)(\d{6})$/, '$2.$1')
   const cn = /^(\d{6})(?:\.(SH|SZ|BJ))?$/.exec(text)
   if (cn) {
@@ -204,6 +225,7 @@ export function ticker(raw: string) {
     throw Error('请输入有效的美股、A 股或港股代码')
   return { symbol: text.replace('.', '-'), market: 'US' as const, quote_code: 'us' + text.replace('-', '.') }
 }
+export const marketCurrency = { CN: 'CNY', US: 'USD', HK: 'HKD' } as const
 export function symbolKey(raw: string) {
   try {
     return ticker(raw).symbol

@@ -26,7 +26,7 @@ try {
   await writeFile(path.join(frontend, 'public/data/targets/AAPL.json'), JSON.stringify(quote))
   await writeFile(path.join(frontend, 'public/data/index.json'), JSON.stringify({
     version: 1, generatedAt: quote.automation.generatedAt,
-    targets: [{ symbol: 'AAPL', name: 'Test Company', market: 'NASDAQ', analyzedAt: quote.automation.generatedAt }],
+    targets: [{ symbol: 'AAPL', price: 88, currency: 'CNY', dcfExpectedValue: 150, name: 'Test Company', market: 'NASDAQ', analyzedAt: quote.automation.generatedAt }],
   }))
   const initialManifest = await readFile(path.join(frontend, 'public/data/index.json'), 'utf8')
   const testGit = process.env.SMOKE_GIT === '1'
@@ -74,6 +74,10 @@ try {
   assert.equal(health.ok, true)
   assert.equal(health.analysisModel, 'gpt-6.2-sol')
   assert.equal(health.publishedTargets, 1)
+  const screener = async (path: string) => (await fetch(base + '/api/screener/' + path)).json()
+  const listing = (await screener('reports')).targets[0]
+  assert.deepEqual([listing.price, listing.currency, listing.expectedValue, listing.pw_val], [100, 'USD', 120, null])
+  assert.equal(listing.dcfExpectedValue, undefined)
   const admin = await fetch(base)
   assert.ok((await admin.text()).includes('析衡'))
   assert.equal(admin.headers.get('x-frame-options'), 'DENY')
@@ -171,7 +175,7 @@ try {
           equity_b: 2.5,
           negative_equity: false,
           goodwill_b: 0.05,
-          goodwill_to_equity_pct: 2,
+          // Old scans may lack goodwill_to_equity_pct and weighted valuation.
           nci_b: 0,
           diluted_shares_b: 0.15,
           net_debt_b: -1.5,
@@ -226,10 +230,43 @@ try {
       },
     }),
   )
-  const batch = await (await post('watchlist/add-batch', { limit: 5 })).json()
+  const scanned = (await screener('scan')).scan.passed[0]
+  assert.ok(scanned.pw_val > 0)
+  assert.equal((await screener('sources/DECK')).scan.row.base_val, scanned.base_val)
+  const batch = await (await post('watchlist/add-batch', { symbols: ['DECK'] })).json()
   assert.deepEqual(batch.added, ['DECK'])
   const deckDetail = await (await fetch(base + '/api/screener/target/DECK')).json()
   assert.equal(deckDetail.quote.historical, false)
+  assert.equal(deckDetail.target.forensic_summary.goodwill_to_equity_pct, null)
+  const deckPreview = await (await post('calibrate/preview', { symbol: 'DECK' })).json()
+  const deckDraft = (await screener('monitor')).draft_ranked.find((r: { symbol: string }) => r.symbol === 'DECK')
+  for (const key of ['base_val', 'pw_val', 'mos_pct', 'strict_perp_irr_pct', 'valuation_date']) {
+    assert.ok(scanned[key] != null, key)
+    for (const row of [deckDraft, deckDetail.work, deckPreview]) assert.equal(row[key], scanned[key], key)
+  }
+  assert.equal(JSON.parse(await readFile(scanPath, 'utf8')).passed[0].base_val, 145)
+  const observe = async () => (await fetch(base + '/api/screener/watch/LII')).json()
+  const before = await observe()
+  assert.equal(before.configured, false)
+  assert.equal((await post('watch/LII/ai', { action: 'suggest', version: before.version, confirmed: true })).status, 400)
+  assert.equal((await observe()).version, before.version)
+  const rule = {
+    priority: 'P2', kind: 'number', name: '测试指标', threshold: -1.025, op: 'lt', unit: '%',
+    thesis: '复核需求', action: '重审', days: 45, auto_metric: null,
+  }
+  const saveWatch = { action: 'save', version: before.version, items: [{ rule }] }
+  const after = await (await post('watch/LII', saveWatch)).json()
+  assert.equal(after.entries.length, before.entries.length + 1)
+  assert.equal(after.entries.at(-1).status, '待核实')
+  assert.equal((await post('watch/LII', saveWatch)).status, 409)
+  assert.equal((await post('watch/LII', { ...saveWatch, version: after.version })).status, 400)
+  const afterSave = await (await fetch(base + '/api/screener/target/LII')).json()
+  assert.deepEqual(afterSave.target.lab.plan, plan)
+  assert.equal(afterSave.sentinels.at(-1).threshold, -1.025)
+  const paused = await (await post('watch/LII', { action: 'pause', version: after.version, id: after.entries.at(-1).id })).json()
+  assert.equal(paused.entries.at(-1).status, '已暂停')
+  assert.equal((await post('watchlist/update', { ...labDraft, revision: afterSave.revision + 1 })).status, 200)
+  assert.equal((await observe()).entries.at(-1).status, '已暂停')
   assert.equal((await fetch(base + '/data/screener/portfolio.json')).status, 404)
   assert.equal(await readFile(path.join(frontend, 'public/data/index.json'), 'utf8'), initialManifest)
   const preview = await fetch(`${base}/preview/AAPL`, { redirect: 'manual' })

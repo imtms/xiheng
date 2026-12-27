@@ -18,7 +18,8 @@ import {
   ChartNoAxesCombined,
 } from 'lucide-react'
 import { symbolKey } from '../screener/model.js'
-import type { Detail } from '../screener/service.js'
+import { CompareDialog } from './comparison.js'
+import type { Detail, Sources } from '../screener/service.js'
 import type { Monitor } from '../screener/portfolio.js'
 import {
   api,
@@ -34,6 +35,8 @@ import {
 } from './common.js'
 import { Home, Ladder, Risk } from './portfolio.js'
 import { Library, Scanner, Publishing } from './sources.js'
+import { WatchDialog } from './watch.js'
+import type { WatchView } from '../screener/watch-service.js'
 import { Research } from './research.js'
 import './styles.css'
 
@@ -43,7 +46,7 @@ const nav = [
   ['scan', '市场扫描', ScanSearch],
   ['draft', '候选研究', ClipboardList],
   ['verified', '终审阶梯', Layers],
-  ['risk', '风险监控', ShieldCheck],
+  ['risk', '观察与证伪', ShieldCheck],
   ['admin', '分析与发布', Send],
 ] as const
 const current = () => nav.find(([id]) => id === location.hash.slice(1)) || nav[0]
@@ -102,7 +105,7 @@ function App() {
     [reports, setReports] = useState<Listing[]>([])
   const [notice, setNotice] = useState(''),
     [busy, setBusy] = useState(''),
-    [dialog, setDialog] = useState<'add' | 'bark' | Detail>(),
+    [dialog, setDialog] = useState<'add' | 'bark' | Detail | WatchView | Sources>(),
     [symbol, setSymbol] = useState(''),
     [localError, setLocalError] = useState('')
   const autoRefreshed = useRef(false)
@@ -148,19 +151,35 @@ function App() {
     window.addEventListener('hashchange', hash)
     return () => window.removeEventListener('hashchange', hash)
   }, [])
+  useEffect(() => {
+    if (view !== 'risk' && view !== 'home') return
+    const update = () => {
+      if (document.visibilityState === 'visible' && !dialog) load()
+    }
+    const timer = setInterval(update, 60000)
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+    }
+  }, [view, dialog])
   const running = admin.targets.some((t) => t.status === 'analyzing')
   useEffect(() => {
     if (!running && view !== 'admin') return
     const timer = setInterval(() => reload().catch((e) => setNotice(errorText(e))), 5000)
     return () => clearInterval(timer)
   }, [running, view])
-  const existing = new Set(data ? [...data.ranked, ...data.draft_ranked].map((r) => r.symbol) : [])
+  const existing = new Set(data?.watchTargets.map((t) => symbolKey(t.symbol)) || [])
   const matching = reports.find((r) => symbolKey(r.symbol) === symbolKey(symbol))
   const found = existing.has(symbolKey(symbol))
   const close = () => {
     setDialog(undefined)
     setLocalError('')
   }
+  // Mutations return an immediate monitor without linked report versions. Restore them after a save.
+  useEffect(() => {
+    if (data?.versions_checked === false && !dialog) load()
+  }, [data, dialog])
   const saved: Saved = (data, text) => {
     setData(data)
     close()
@@ -182,6 +201,8 @@ function App() {
   }
   const open = (s: string) =>
     action('正在读取研究…', async () => setDialog(await api<Detail>('target/' + encodeURIComponent(s))))
+  const watch = (s: string) =>
+    action('正在读取观察…', async () => setDialog(await api<WatchView>('watch/' + encodeURIComponent(s))))
   const add: Add = (s, source) => {
     if (existing.has(symbolKey(s))) return open(s)
     action('正在生成候选草稿…', async () => {
@@ -191,7 +212,10 @@ function App() {
       setDialog(await api<Detail>('target/' + encodeURIComponent(s)))
     })
   }
+  const compare = (s: string) =>
+    action('正在对照来源…', async () => setDialog(await api<Sources>('sources/' + encodeURIComponent(s))))
   const props = {
+    compare,
     existing,
     open,
     add,
@@ -205,7 +229,7 @@ function App() {
     library: reports.length,
     draft: data?.draft_ranked.length || 0,
     verified: data?.ranked.length || 0,
-    risk: data?.sentinels.filter((x) => x.breached).length || 0,
+    risk: data?.observations.filter((x) => x.breached).length || 0,
   }
   const macro = data && (
     <>
@@ -311,7 +335,7 @@ function App() {
           {view === 'library' ? (
             <Library reports={reports} {...props} />
           ) : view === 'admin' ? (
-            <Publishing admin={admin} reload={reload} />
+            <Publishing admin={admin} reload={reload} compare={compare} />
           ) : view === 'scan' ? (
             <Scanner {...props} />
           ) : !data ? (
@@ -322,24 +346,28 @@ function App() {
             <Home
               data={data}
               open={open}
+              watch={watch}
               count={reports.length}
               reports={reports}
               admin={admin}
               onMonitor={props.onMonitor}
             />
           ) : view === 'risk' ? (
-            <Risk data={data} open={open} />
+            <Risk data={data} open={open} watch={watch} />
           ) : (
             <Ladder
               rows={view === 'draft' ? data.draft_ranked : data.ranked}
               draft={view === 'draft'}
+              watch={watch}
               open={open}
             />
           )}
           {view === 'home' && <div className="card mobile-macro">{macro}</div>}
         </div>
       </main>
-      {dialog === 'bark' ? (
+      {dialog && typeof dialog === 'object' && 'work' in dialog && !('target' in dialog) ? (
+        <CompareDialog data={dialog} close={close} {...props} />
+      ) : dialog === 'bark' ? (
         <Notifications close={close} />
       ) : dialog === 'add' ? (
         <Modal
@@ -397,7 +425,12 @@ function App() {
           </form>
         </Modal>
       ) : (
-        dialog && <Research detail={dialog} saved={saved} close={close} />
+        dialog &&
+        ('entries' in dialog ? (
+          <WatchDialog initial={dialog} refresh={load} close={close} />
+        ) : (
+          <Research detail={dialog} saved={saved} close={close} watch={watch} />
+        ))
       )}
     </>
   )

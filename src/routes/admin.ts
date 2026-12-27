@@ -38,9 +38,9 @@ router.post('/targets/:symbol/analyze', async (request, response) => {
     return
   }
 
-  await createTask(symbol)
+  const { task } = await createTask(symbol)
   try {
-    const run = await enqueueAnalysis(symbol)
+    const run = await enqueueAnalysis(task.symbol)
     response.status(202).json({ ok: true, run })
   } catch (error) {
     if (error instanceof AnalysisAlreadyRunningError) {

@@ -213,6 +213,9 @@ export function calibrate(original: Target, changes: Changes, preserveAnchor = f
     if (input.fixed_g10_pct != null) t.fixed_g10 = input.fixed_g10_pct / 100
     if (input.non_op_net != null) t.bridge.non_op_net = input.non_op_net
   }
+  // Published per-share results are valid only for the original DCF assumptions.
+  if (t.model_type === 'fcff_dcf' && Object.keys(input).some((k) => !['dist_oe0', 'fixed_g10_pct'].includes(k)))
+    delete t.published
   advanced(t, input)
   return t
 }

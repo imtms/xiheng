@@ -1,0 +1,210 @@
+import { z } from 'zod'
+import { autoMetric, now, operator, priority, type Sentinel, type Target } from './model.js'
+
+export const comparisons = { lt: '<', lte: '≤', gt: '>', gte: '≥' }
+export const metrics = {
+  pe: ['市盈率', 'x'],
+  pb: ['市净率', 'x'],
+  opm_pct: ['营业利润率', '%'],
+  fcf_to_ni_pct: ['FCF / 净利润', '%'],
+  nd_ebitda: ['净债 / EBITDA', 'x'],
+  roe_pct: ['ROE', '%'],
+  rote_pct: ['有形净资产回报率', '%'],
+} satisfies Record<NonNullable<Sentinel['auto_metric']>, string[]>
+export const metricNotes = {
+  pe: '最新报价与最近可用盈利，每日检查。亏损时待核实。',
+  pb: '最新报价与可用每股净资产，每日检查。缺少每股净资产时待核实。',
+  opm_pct: '公司整体 EBIT / 营收。港股筛选值为估算，需另行复核。',
+  fcf_to_ni_pct: '美股扣除股权激励，A 股扣除利息。港股估算值需另行复核。',
+  nd_ebitda: '美股含租赁的广义净债 / EBITDA。其他市场需另行复核。',
+  roe_pct: '当期净利润 / 同期末净资产，不采用历史中位数。',
+  rote_pct: '当期净利润 / 同期末扣商誉净资产。港股缺少商誉明细时需另行复核。',
+}
+export const levels = { P0: '核心假设失效', P1: '经营预警', P2: '趋势观察' }
+export const ruleSchema = z
+  .strictObject({
+    name: z.string().trim().min(1).max(160),
+    priority,
+    thesis: z.string().trim().max(500),
+    kind: z.enum(['number', 'event']),
+    op: operator,
+    threshold: z.number(),
+    unit: z.string().trim().max(40),
+    auto_metric: autoMetric.nullable(),
+    action: z.string().trim().min(1).max(500),
+    days: z.number().int().min(1).max(365),
+  })
+  .refine(
+    (r) => !r.auto_metric || (r.kind === 'number' && r.unit === metrics[r.auto_metric][1]),
+    '指标与单位不匹配',
+  )
+export type Rule = z.infer<typeof ruleSchema>
+const findingSchema = z.object({
+  checked: z.string(),
+  date: z.string(),
+  source: z.enum(['AI', '财报', '行情', '原快照']),
+  value: z.number().nullable(),
+  hit: z.boolean().nullable(),
+  note: z.string(),
+  url: z.string(),
+})
+export type Finding = z.infer<typeof findingSchema>
+const entrySchema = z.object({
+  id: z.string(),
+  rule: ruleSchema,
+  paused: z.boolean(),
+  history: z.array(findingSchema),
+  basis: z.string().optional(),
+})
+export type Entry = z.infer<typeof entrySchema>
+export const watchSchema = z.object({
+  entries: z.array(entrySchema).optional(),
+  ideas: z.array(z.object({ id: z.string(), rule: ruleSchema, url: z.string() })).default([]),
+  suggested: z.string().optional(),
+})
+export type Book = z.infer<typeof watchSchema>
+export const condition = (r: Rule) =>
+  r.kind === 'event' ? r.name : `${r.name} ${comparisons[r.op]} ${r.threshold}${r.unit}`
+export function compare(r: Rule, n: number) {
+  return { lt: n < r.threshold, lte: n <= r.threshold, gt: n > r.threshold, gte: n >= r.threshold }[r.op]
+}
+export const today = () => now().slice(0, 10)
+export const plusDays = (day: string, n: number) =>
+  new Date(Date.parse(day) + n * 86400000).toISOString().slice(0, 10)
+const isoDate = z.iso.date()
+export const validDay = (date: string) => isoDate.safeParse(date).success && date <= today()
+export const priceMetric = (r: Rule) => r.auto_metric === 'pe' || r.auto_metric === 'pb'
+export function entriesFor(t: Target, book?: Book): Entry[] {
+  return (
+    book?.entries ??
+    t.sentinels.map((s) => {
+      const rule: Rule = {
+        name: s.name,
+        priority: s.priority,
+        thesis: '',
+        action: s.action,
+        op: s.op,
+        threshold: s.threshold,
+        kind: 'number',
+        auto_metric: s.auto_metric ?? null,
+        unit: s.unit,
+        days: 90,
+      }
+      const fs = t.forensic_summary
+      const date = String((s.auto_metric && fs?.report_end) || t.report_date || '').slice(0, 10)
+      // Legacy screeners used zero as a fallback for unavailable ratios.
+      const missing = !!s.auto_metric && s.current === 0 && fs?.[s.auto_metric] !== 0
+      return {
+        id: s.id,
+        rule,
+        paused: false,
+        history: [
+          {
+            date,
+            checked: date,
+            source: '原快照',
+            value: missing ? null : s.current,
+            hit: missing ? null : compare(rule, s.current),
+            note: '建档时的参考值，需复核数据期与口径。',
+            url: '',
+          },
+        ],
+      }
+    })
+  )
+}
+export function observation(e: Entry) {
+  const last = e.history[0]
+  const valid = e.history.find((f) => f.hit !== null)
+  const interval = priceMetric(e.rule) && last?.source === '行情' ? 1 : e.rule.days
+  const due = last && validDay(last.checked.slice(0, 10)) ? plusDays(last.checked.slice(0, 10), interval) : ''
+  const status = e.paused
+    ? '已暂停'
+    : !last || last.hit === null || !due
+      ? '待核实'
+      : due <= today()
+        ? '已到期'
+        : last.hit
+          ? '已触发'
+          : '未触发'
+  return { status, due: status === '待核实' ? '' : due, valid, last }
+}
+export function sentinels(t: Target, book?: Book) {
+  return entriesFor(t, book).map((e) => {
+    const { status, due, valid, last } = observation(e)
+    const { name: metric, priority, op, threshold, unit, action, kind, auto_metric } = e.rule
+    return {
+      symbol: t.symbol,
+      name: t.name,
+      stage: t.review_status,
+      sentinel_id: e.id,
+      metric,
+      priority,
+      op,
+      threshold,
+      unit,
+      action,
+      kind,
+      auto_metric,
+      status,
+      due,
+      current: valid?.value ?? null,
+      asOf: valid?.date,
+      previousHit: valid?.hit,
+      source: last?.source,
+      condition: condition(e.rule),
+      breached: status === '已触发',
+    }
+  })
+}
+export type Signal = ReturnType<typeof sentinels>[number]
+export function record(e: Entry, f: Finding) {
+  const last = e.history[0]
+  // Keep the most recent usable reading even through repeated inconclusive checks.
+  const valid = e.history.find((h) => h.hit !== null)
+  if (
+    last &&
+    last.source === f.source &&
+    last.checked.slice(0, 10) === f.checked.slice(0, 10) &&
+    last.date === f.date &&
+    last.value === f.value &&
+    last.hit === f.hit &&
+    last.note === f.note &&
+    last.url === f.url
+  )
+    e.history.shift()
+  e.history = [f, ...e.history].slice(0, 20)
+  if (valid && !e.history.some((h) => h.hit !== null)) e.history[19] = valid
+}
+
+export type MetricMap = Partial<Record<NonNullable<Sentinel['auto_metric']>, number | null>>
+export function observeMetrics(
+  book: Book | undefined,
+  values: MetricMap,
+  date: string,
+  source: '行情' | '财报',
+  note: string,
+) {
+  for (const e of book?.entries ?? []) {
+    const k = e.rule.auto_metric
+    if (e.paused || !k || !(k in values)) continue
+    const n = values[k]
+    const prior = observation(e).valid
+    const usable =
+      typeof n === 'number' &&
+      Number.isFinite(n) &&
+      validDay(date) &&
+      date >= plusDays(today(), -185) &&
+      (!prior?.date || prior.source === '原快照' || date >= prior.date)
+    if (!usable && prior?.source === 'AI' && date < prior.date) continue
+    record(e, {
+      source,
+      checked: now(),
+      date,
+      value: usable ? n : null,
+      hit: usable ? compare(e.rule, n) : null,
+      note: usable ? note : '缺少同口径新数据或财报期末过旧，需核实。',
+      url: '',
+    })
+  }
+}

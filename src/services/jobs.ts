@@ -73,6 +73,7 @@ const mergeRiskAnalysis = (
     automation: {
       ...(analysis.automation ?? {}),
       status: 'ai',
+      valuationGeneratedAt: analysis.automation?.valuationGeneratedAt ?? analysis.automation?.generatedAt,
       generatedAt: result.generatedAt,
       model: result.model,
       sources: [...sourceMap.values()].slice(0, 20),
@@ -101,7 +102,7 @@ const executeAnalysis = async ({ symbol, mode }: AnalysisJob) => {
     }
 
     const result = await analyzeSymbol(symbol, forensicBriefFor(symbol))
-    const completedAt = new Date().toISOString()
+    const completedAt = result.analysis.automation.generatedAt
     await saveAnalysis(result.analysis)
     await updateTask(symbol, {
       name: result.analysis.company.name,

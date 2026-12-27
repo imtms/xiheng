@@ -366,7 +366,7 @@ export function Comparison({
                     <strong>{pct(v.mos_pct)}</strong>
                   </div>
                   <div>
-                    <small>永续 IRR</small>
+                    <small>基准隐含 IRR</small>
                     <strong>
                       {v.irr_bound}
                       {pct(v.strict_perp_irr_pct)}
@@ -477,7 +477,7 @@ export function Matrix({ d, t, price }: { d: Detail; t: Target; price: number })
             <b>{pct(focus.mos_pct)}</b>
           </div>
           <div className="between">
-            <span>永续 IRR</span>
+            <span>基准隐含 IRR</span>
             <b>
               {focus.irr_bound}
               {pct(focus.strict_perp_irr_pct)}
