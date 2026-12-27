@@ -5,6 +5,7 @@ import {
   prepare,
   insert,
   latestScan,
+  persistScan,
   load,
   monitorWithContext,
   refresh,
@@ -46,7 +47,7 @@ const dry = !!o['dry-run']
 if (market === 'HK' && ['scan', 'universe'].includes(command)) throw Error('港股仅支持监控或报告导入')
 const markets = market === 'US' || market === 'CN' ? ([market] as ('US' | 'CN')[]) : (['CN', 'US'] as const)
 function output(name: string, data: unknown, md: string) {
-  save('runs/latest_' + name + '.json', data)
+  if (name !== 'scan') save('runs/latest_' + name + '.json', data)
   write('runs/latest_' + name + '.md', md + '\n')
   console.log(md)
 }
@@ -61,11 +62,11 @@ switch (command) {
       [
         `# 研究快照 · ${m.generated_at}`,
         m.warning,
-        '|代码|公司|价格|基准|安全边际|永续 IRR|隐含10Y增速|十年 IRR|结论|',
+        '|代码|公司|价格|基准|安全边际|隐含折现率|隐含10Y增速|固定倍数回报简式|结论|',
         '|---|---|---:|---:|---:|---:|---:|---:|---|',
         ...rows.map(
           (r) =>
-            `|${r.symbol}|${r.name}|${r.currency} ${r.price}${r.historical ? ' (历史)' : ''}|${r.base_val}|${r.mos_pct}%|${r.irr_bound}${r.strict_perp_irr_pct}%|${r.implied_10y_rev_cagr_pct != null ? r.implied_rev_bound + r.implied_10y_rev_cagr_pct + '%' : '—'}|${r.fixed_mult_irr_pct}%|${r.decision.label+' · '+r.decision.hint}|`,
+            `|${r.symbol}|${r.name}|${r.currency} ${r.price}${r.historical ? ' (历史)' : ''}|${r.base_val}|${r.mos_pct}%|${r.irr_bound}${r.strict_perp_irr_pct}%|${r.implied_10y_rev_cagr_pct != null ? r.implied_rev_bound + r.implied_10y_rev_cagr_pct + '%' : '—'}|${r.fixed_mult_irr_pct}%|${r.decision.label + ' · ' + r.decision.hint}|`,
         ),
         ...m.factor_audit.warnings,
         ...m.sentinels.filter((s) => s.breached).map((s) => s.symbol + ' ' + s.metric + ' · ' + s.action),
@@ -103,9 +104,11 @@ switch (command) {
       load().macro,
     )
     const lines = s.passed.map(
-      (r) => `- ${r.symbol} ${r.name} · 评分 ${r.triage_score} · PE ${r.pe} · ${r.warnings.join('、')}`,
+      (r) =>
+        `- ${r.symbol} ${r.name} · 评分 ${r.triage_score} · PE ${r.pe} · ${[...new Set([...r.warnings, ...(r.overfit_warnings || [])])].join('、')}`,
     )
     const title = `初筛通过 ${s.passed.length} / ${s.stats.fetched_financials_count} · ${s.generated_at}`
+    persistScan(s)
     output('scan', s, ['# ' + title, ...lines].join('\n'))
     if (o.notify || dry) console.log(await send(message(title, lines.slice(0, 5).join('\n')), dry))
     break
@@ -134,14 +137,20 @@ switch (command) {
       const count = z.coerce.number().int()
       scanData = await scan(
         [...markets],
-        count.min(0).max(2000).parse(o.limit || 0),
-        count.min(1).max(8).parse(o.workers || 6),
+        count
+          .min(0)
+          .max(2000)
+          .parse(o.limit || 0),
+        count
+          .min(1)
+          .max(8)
+          .parse(o.workers || 6),
         o.refresh,
         undefined,
         o.loose ? false : (policy.stage1_forensic_rules.strict_forensic_veto ?? true),
         load().macro,
       )
-      save('runs/latest_scan.json', scanData)
+      persistScan(scanData)
     }
     const m = await monitorWithContext(market === 'ALL' ? undefined : [market])
     const tasks = await listTasks().catch(() => [])
@@ -149,8 +158,10 @@ switch (command) {
       .filter((t) => t.hasAnalysis && t.nextReviewAt && isReviewDue(t.nextReviewAt))
       .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
     const watchActions = m.observations.filter((s) => ['已触发', '待核实', '已到期'].includes(s.status))
-    const buyZone = m.ranked.filter(r=>r.decision.actionable)
-    const topScan = (scanData?.passed || []).filter((r) => r.draft_verdict === '初估值得精算').slice(0, 8)
+    const buyZone = m.ranked.filter((r) => r.decision.actionable)
+    const topScan = (scanData?.version === policy.version ? scanData.passed : [])
+      .filter((r) => r.draft_verdict === '初估值得精算')
+      .slice(0, 8)
     output(
       'daily',
       {
@@ -168,18 +179,15 @@ switch (command) {
         `终审触发买点（Gate 1/2）：${buyZone.length} 只`,
         ...buyZone.map(
           (r) =>
-            `- ${r.symbol} ${r.name} · ${gateNames[r.decision.gate]} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}%`,
+            `- ${r.symbol} ${r.name} · ${gateNames[r.decision.gate]} · MoS ${r.mos_pct}% · 隐含折现率 ${r.strict_perp_irr_pct}%`,
         ),
         `扫描低估发现（初估值得精算）：${topScan.length} 只`,
         ...topScan.map(
           (r) =>
-            `- ${r.symbol} ${r.name} · MoS ${r.mos_pct ?? '—'}% · 永续 IRR ${r.strict_perp_irr_pct ?? '—'}% · 优先分 ${r.triage_score}`,
+            `- ${r.symbol} ${r.name} · MoS ${r.mos_pct ?? '—'}% · 隐含折现率 ${r.strict_perp_irr_pct ?? '—'}% · 优先分 ${r.triage_score}`,
         ),
         ...watchFailures.map((symbol) => '- 观察财报更新失败 · ' + symbol),
-        ...watchActions.map(
-          (s) =>
-            `- 终审 · ${s.symbol} ${s.priority} ${s.status} · ${s.condition}`,
-        ),
+        ...watchActions.map((s) => `- 终审 · ${s.symbol} ${s.priority} ${s.status} · ${s.condition}`),
         ...m.factor_audit.warnings.map((w) => `- 护栏预警：${w}`),
         ...dueReviews.map((r) => `- 报告到期复核：${r.symbol} ${r.name || ''}（${r.nextReviewAt}）`),
       ].join('\n'),

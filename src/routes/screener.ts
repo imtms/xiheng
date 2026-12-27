@@ -13,6 +13,7 @@ import {
   importExternalRatings,
   insert,
   latestScan,
+  persistScan,
   load,
   loadExternalRatings,
   monitorWithContext,
@@ -35,7 +36,6 @@ import {
   watchView,
 } from '../screener/watch-service.js'
 import { scan, technicalCheck, universe } from '../screener/market.js'
-import { save } from '../screener/storage.js'
 import { alerts, barkStatus, message, send } from '../screener/bark.js'
 import { reportCatalog, watchEvidence } from '../screener/reports.js'
 import { isReviewDue } from '../lib/review.js'
@@ -209,7 +209,7 @@ router.post('/scan/run', (req, res) => {
     p.strict,
     load().macro,
   )
-    .then((data) => save('runs/latest_scan.json', data))
+    .then(persistScan)
     .catch((e) => {
       job.error = e.message
     })

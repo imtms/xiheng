@@ -1,5 +1,5 @@
 import { now, round, clamp, ticker, policy, type Sentinel, type Macro, type Target } from './model.js'
-import { peak, type Snapshot } from './financials.js'
+import { cyclical, isFinancialSector, screen, peak, type Snapshot } from './financials.js'
 
 const factors: Record<string, string> = {
   technology: '全球科技硬件与企业软件资本开支',
@@ -21,20 +21,11 @@ const factors: Record<string, string> = {
   utilities: '公用事业管制回报与电力需求',
   'real estate': '商业地产租金与利率敏感周期',
 }
-const cyclical =
-  /energy|oil|refin|valero|phillips|marathon|eog|chord|mining|gold|copper|lithium|aluminum|chemical|steel|coal|shipping|airline|memory|micron|materials|homebuild|drilling|exploration|fertilizer|potash|矿|金|铜|铝|锂|油|炼化|石化|煤炭|煤业|有色|钢铁|化工|化学|能源|盐湖|稀土|多晶硅|光伏|面板|航运|海运|存储|猪|养殖/i
 const aiRisk =
   /adobe|accenture|salesforce|intuit|workday|software|consulting|advertising|staffing|it services|adp|paychex|gartner|h&r block|tax prep|tyler tech|bentley|synopsys|cadence|endava|clarivate|epam|cognizant|infosys|wipro|chegg|duolingo|legalzoom|outsourc|bpo|saas|软件|外包|咨询|广告|营销|人力资源|税务|信息服务|数据服务/i
 const physical =
   /hardware|semiconductor|industrial|medical|health|insurance|bank|beverage|food|liquor|茅台|五粮液|医药|制造|电力|银行|保险/i
-const financialRe =
-  /financial|bank|insurance|insurer|capital markets|broker|securities|asset management|consumer finance|credit services|chubb|american express|wells fargo|lpl financial|银行|保险|证券|信托|期货|东方财富/i
-
-export function isFinancialSector(name: string, sector: string) {
-  const text = `${sector} ${name}`
-  if (/software|data|technology|信息服务|软件/i.test(sector)) return false
-  return financialRe.test(text)
-}
+export { isFinancialSector }
 
 export function classify(name: string, sector: string) {
   const text = sector + ' ' + name
@@ -56,6 +47,8 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     max_5y_opm_pct: max,
   } = s
   if (shares <= 0) throw Error('缺少有效股本')
+  if (s.income_period && s.income_period !== s.report_end) throw Error('归母利润期末不一致，请先核实财报')
+  if (!sector && market === 'US') sector = s.classification_sector || ''
   const profile = classify(name, sector),
     us = market === 'US',
     hk = market === 'HK'
@@ -78,8 +71,9 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   const cycle = business_type === 'cyclical_leader'
   const notes: string[] = []
   if (volatile || (profile.cyclical && peak(s.ebit_margin_pct, median, s.ttm_vs_5y_rev_ratio)))
-    notes.push(`周期波动识别，五年 EBIT 率区间 ${min}% ~ ${max}%，采用中周期归一化，禁用 Gate 1。`)
-  if (profile.ai_wall === 'L2') notes.push('AI 护城河初判 L2，禁用 Gate 1，Gate 2 需至少 25% 安全边际并复核席位替代风险。')
+    notes.push(`周期波动识别，历史 EBIT 率区间 ${min}% ~ ${max}%，采用中周期归一化，禁用 Gate 1。`)
+  if (profile.ai_wall === 'L2')
+    notes.push('AI 护城河初判 L2，禁用 Gate 1，Gate 2 需至少 25% 安全边际并复核席位替代风险。')
   if (negativeEquity) notes.push('账面净资产为负，自动分型不归入复利型，须核查回购与债务杠杆。')
   notes.push(...s.red_flags.map((w) => '法证预警 · ' + w))
   const signals: Sentinel[] = []
@@ -114,6 +108,15 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     : hk
       ? '东方财富港股'
       : '东方财富'
+  const isFinEntity = s.is_financial ?? isFinancialSector(name, sector)
+  if (isFinEntity && !(s.equity_b > 0)) throw Error('金融普通股权益不可用')
+  const checked = screen(isFinEntity ? { ...s, is_financial: true } : s, { strict: true })
+  const risks = [...checked.screen_risks]
+  if (!isFinEntity && (profile.cyclical || volatile))
+    risks.push({ code: 'cycle', message: '周期性业务或利润波动较大，需核实中周期盈利' })
+  if (profile.ai_wall === 'L2') risks.push({ code: 'ai_l2', message: '需核实 AI 替代风险' })
+  if (!isFinEntity && s.ebit_margin_pct == null) risks.push({ code: 'ebit', message: '营业利润率为反推值' })
+  notes.push(...(s.data_notes || []))
   const shared = {
     symbol,
     name,
@@ -132,8 +135,16 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     real_factor: profile.factor || (us ? '北美核心行业龙头' : hk ? '港股核心行业龙头' : 'A股核心行业龙头'),
     sentinels: signals,
     analysis_notes: notes,
+    screen_risks: risks,
+    strict_failures: checked.fail_reasons,
     forensic_summary: {
       report_end: s.report_end,
+      financial_entity: Number(isFinEntity),
+      forward_checked_at: s.forward_checked_at ?? null,
+      forward_period: s.forward_period ?? null,
+      payout_basis: s.payout_basis ?? null,
+      fcf_years: s.fcf_years ?? null,
+      income_tag: s.income_tag ?? null,
       revenue_b: s.rev_b,
       equity_b: s.equity_b,
       goodwill_b: s.goodwill_b,
@@ -173,15 +184,11 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     },
   }
   const bs_date = s.bs_date || s.report_end
-  const isFinEntity =
-    ('is_financial' in s && !!s.is_financial) ||
-    (us && isFinancialSector(name, sector) && s.equity_b > 0)
 
   if (isFinEntity && s.equity_b > 0) {
     const equity = round(us ? Math.max(s.equity_b - s.goodwill_b, s.equity_b * 0.45) : s.equity_b, 3)
     const raw = ni / equity,
-      latest =
-        ((!us && 'latest_fy_roe_pct' in s ? s.latest_fy_roe_pct : undefined) || s.roe_pct || raw * 100) / 100,
+      latest = (s.latest_fy_roe_pct ?? s.roe_pct ?? raw * 100) / 100,
       normal = (s.roe_pct || latest * 100) / 100
     const ke = us
       ? rate(macro.us_10y_rf + 0.044, 0.09, 0.106)
@@ -194,7 +201,17 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       const g1_5 = rate(s.rev_cagr_pct ? (s.rev_cagr_pct / 100) * 0.65 : 0.055, 0.035, 0.085),
         g6_10 = rate(g1_5 * 0.65, 0.025, 0.055)
       notes.push(`轻资产金融 ROTE 超过 35%，按所有者盈余 ${oe0_b}B 估值，核查管理费及资金净流出。`)
-      signal('roe', '净资产收益率', s.roe_pct || 0, 20, '核查费率下滑或 AUM 净流出', 'lt', '%', 'P0', 'roe_pct')
+      signal(
+        'roe',
+        '净资产收益率',
+        s.roe_pct || 0,
+        20,
+        '核查费率下滑或 AUM 净流出',
+        'lt',
+        '%',
+        'P0',
+        'roe_pct',
+      )
       return {
         ...shared,
         model_type: 'oe_anchor',
@@ -239,7 +256,9 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       signal('pe', 'TTM 市盈率', s.pe || 0, 22, '核查估值', 'gt', 'x', 'P1', 'pe')
     } else {
       shared.business_type = 'cash_cow'
-      shared.real_factor = name.includes('银行') ? '中国银行净息差与宏观信贷周期' : '中国金融保险与资本市场周期'
+      shared.real_factor = name.includes('银行')
+        ? '中国银行净息差与宏观信贷周期'
+        : '中国金融保险与资本市场周期'
       signal(
         'roe',
         '普通股年化 ROE',
@@ -251,17 +270,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         'P0',
         'roe_pct',
       )
-      signal(
-        'pb',
-        '市净率',
-        'pb' in s ? s.pb || 0 : 0,
-        1.35,
-        '核查银行保险估值',
-        'gt',
-        'x',
-        'P1',
-        'pb',
-      )
+      signal('pb', '市净率', 'pb' in s ? s.pb || 0 : 0, 1.35, '核查银行保险估值', 'gt', 'x', 'P1', 'pb')
     }
     return {
       ...shared,
@@ -328,20 +337,10 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       )
   }
   if (margin < raw - 0.5) notes.push(`中周期利润率回归，EBIT 率由 ${raw}% 下调至 ${margin}%。`)
-  if (s.opm_trend_pp != null && s.opm_trend_pp <= -1.5) {
-    const slide = Math.max(-2.5, round(s.opm_trend_pp * 0.4, 2))
-    margin = Math.max(0.5, round(margin + slide, 2))
-    notes.push(`反过拟合 · 盈利边际下滑（${s.opm_trend_pp}pp），常态 EBIT 率延续衰减至 ${margin}%。`)
-  }
-  if (s.forward_eps_vs_ttm_pct != null && s.forward_eps_vs_ttm_pct <= -15) {
-    const fwdFactor = clamp(1 + (s.forward_eps_vs_ttm_pct / 100) * 0.5, 0.7, 0.95)
-    margin = Math.max(0.5, round(margin * fwdFactor, 2))
-    notes.push(`反过拟合 · 前瞻一致预期盈利下修（${s.forward_eps_vs_ttm_pct}%），下调常态 EBIT 率至 ${margin}%。`)
-  }
-
-  const sbc = us && 'sbc_pct' in s ? s.sbc_pct : 0
+  // Forward EPS is a level comparison. Neither it nor a one-year margin change resets ten years of EBIT.
+  const sbc = us && 'sbc_pct' in s ? (s.sbc_pct ?? 0) : 0
   // Lower clamp relaxed from 4% to 0.5% so low-margin distributors (e.g. COR/MCK 1.2%~1.5%) are not inflated 3x.
-  const opm = clamp((margin - sbc * 0.85) / 100, 0.005, 0.72),
+  const opm = clamp(margin / 100, 0.005, 0.72),
     hist = s.rev_cagr_pct
   // Anti-overfitting v2: anchor Year-1 growth to min(recent YoY, damped historical CAGR); no forced +2.5% floor.
   const histG = hist != null ? (hist / 100) * (cycle ? 0.4 : 0.6) : cycle ? 0.025 : 0.04
@@ -353,23 +352,14 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     : clamp(Math.max(0.02, y1 * 0.5), 0.02, 0.038)
   if (recentG != null && hist != null && recentG < histG - 0.02)
     notes.push(
-      `反过拟合 · 近期营收减速（YoY ${s.recent_rev_yoy_pct}% vs 历史 CAGR ${hist}%），首年增速下修至 ${round(y1 * 100, 1)}%。`,
+      `反过拟合 · 滚动营收减速（TTM 同比 ${s.recent_rev_yoy_pct}% vs 历史 CAGR ${hist}%），首年增速下修至 ${round(y1 * 100, 1)}%。`,
     )
   const g = cycle || !us ? 0.0225 : 0.025
-  // Anti-overfitting v2: never artificially cap heavy CapEx; take max(TTM, multi-year avg) + CIP wave pulse.
+  // Anti-overfitting v2: never artificially cap heavy CapEx; take max(TTM, multi-year avg).
   const cap = clamp(Math.max(s.capex_pct || 3.5, s.avg_capex_pct || 0) / 100, 0.005, 0.28)
   const da = us ? clamp((s.da_pct || 3) / 100, 0.005, 0.16) : clamp(Math.min(cap, 0.12) * 0.68, 0.02, 0.095)
   const v2Rules = policy.stage1_forensic_rules
-  const cipPulse =
-    s.cip_to_ppe_pct != null &&
-    s.cip_yoy_pct != null &&
-    s.cip_to_ppe_pct > (v2Rules.max_cip_to_ppe_warn_pct ?? 25) &&
-    s.cip_yoy_pct > (v2Rules.max_cip_yoy_warn_pct ?? 50)
-  if (cipPulse)
-    notes.push(`反过拟合 · 在建工程脉冲（占固资 ${s.cip_to_ppe_pct}% / +${s.cip_yoy_pct}%），前三年 CapEx 加计 +1.5%。`)
-  const baseCapexPath = Array.from({ length: 10 }, (_, i) =>
-    rate(cap + (cipPulse && i < 3 ? 0.015 : 0), 0.005, 0.3),
-  )
+  const baseCapexPath = series(cap)
   const nwc = us ? 0.08 : 0.1
   const ronic = round(
     clamp(
@@ -414,10 +404,10 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
           retainedHaircut,
           1,
         )
-      : 1
+      : retainedHaircut
   if (s.shareholder_payout_pct != null && s.shareholder_payout_pct < 50)
     notes.push(
-      `资本配置摩擦 · 近三年股东真实分配率 ${s.shareholder_payout_pct}%，留存自由现金按 ${round(retainedHaircut * 100)}% 折价。`,
+      `资本配置摩擦 · 近三年现金分配估计 ${s.shareholder_payout_pct}%，留存自由现金按 ${round(retainedHaircut * 100)}% 计入固定倍数简式。`,
     )
   const dist = round(
     (fcf && fcf > 0 ? (ni > 0 ? Math.min(fcf, ni * 1.1) : fcf) * scale : Math.max(nopat * 0.78, 0.01)) *
@@ -432,20 +422,10 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       ? 'HKFRS'
       : 'CAS'
   notes.push(
-    `${standardLabel} · 常态 EBIT 率 ${round(opm * 100)}% · ${us ? 'SBC 占营收 ' + sbc + '%' : '筹资利息 ' + ('cas_interest_b' in s ? s.cas_interest_b : 0) + 'B'} · WACC ${round(wacc * 100)}%（含第3/7年双周期消化）。`,
+    `${standardLabel} · 常态 EBIT 率 ${round(opm * 100)}% · ${us ? 'SBC 占营收 ' + sbc + '%' : '筹资利息 ' + ('cas_interest_b' in s ? s.cas_interest_b : 0) + 'B'} · WACC ${round(wacc * 100)}%。`,
   )
-  // Anti-overfitting v2: embed two explicit cycle digestion years (Year 3 & Year 7) & forbid auto margin expansion.
-  const growth = series(y1, y10).map((v, i) =>
-    i === 2 || i === 6
-      ? rate(cycle ? Math.min(v - 0.04, -0.03) : Math.min(v - 0.03, 0), -0.05, 0.06)
-      : v,
-  )
-  const endOpm = clamp(opm * (cycle ? 0.96 : 0.985), 0.005, 0.72)
-  const margins = series(opm, endOpm).map((m, i) =>
-    i === 2 || i === 6
-      ? rate(Math.max(0.005, m - (cycle ? Math.min(0.03, m * 0.18) : Math.min(0.015, m * 0.08))), 0.005, 0.72)
-      : m,
-  )
+  const growth = series(y1, y10)
+  const margins = series(opm, clamp(opm * (cycle ? 0.96 : 0.985), 0.005, 0.72))
   const bearMargin =
     opm < 0.04
       ? Math.max(0.005, opm * 0.75)

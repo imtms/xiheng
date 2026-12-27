@@ -46,7 +46,7 @@ export function figureColumns<T extends Figures>(asOf: (r: T) => string | undefi
       (r) => r.mos_pct,
     ],
     [
-      '基准隐含 IRR',
+      '基准隐含折现率',
       (r) => (
         <b className={(r.strict_perp_irr_pct ?? 0) > 10 && r.irr_bound !== '≤' ? 'green' : ''}>{irr(r)}</b>
       ),
@@ -130,7 +130,7 @@ export function Comparison({ data }: { data: Sources }) {
     ['基准估值', (i) => num(i.r.base_val)],
     ['加权估值', (i) => num(i.r.pw_val)],
     ['基准安全边际', (i) => pct(i.r.mos_pct)],
-    ['基准隐含 IRR', (i) => irr(i.r)],
+    ['基准隐含折现率', (i) => irr(i.r)],
   ]
   if (!items.length) return <p className="muted">尚无可对照的报告、扫描或工作台估值。</p>
   const assumptions: [string, (item: (typeof items)[number]) => string][] = [
@@ -195,8 +195,7 @@ export function Comparison({ data }: { data: Sources }) {
         </details>
       )}
       <p className="muted">
-        安全边际统一按 1 − 股价 / 基准估值。加权估值使用各自的情景概率。隐含 IRR
-        是基准现金流反推的折现率。行情与扫描的价格日期为采集日。
+        安全边际统一按 1 − 股价 / 基准估值。加权估值使用各自的情景概率。用现价和基准现金流反推隐含折现率。FCFF 对应 WACC，权益模型对应股权成本。行情与扫描的价格日期为采集日。
       </p>
       {dates.size > 1 && <p className="callout watch">估值日期不同。对照时请同时核对股价、财报期和假设。</p>}
       {a && (
@@ -224,7 +223,7 @@ export function Comparison({ data }: { data: Sources }) {
               <summary>补算前的扫描记录</summary>
               <p>
                 基准 {num(s.prior.base_val)} · 加权 {num(s.prior.pw_val)} · 安全边际 {pct(s.prior.mos_pct)} ·
-                隐含 IRR {irr(s.prior)}
+                隐含折现率 {irr(s.prior)}
               </p>
             </details>
           )}

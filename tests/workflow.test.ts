@@ -7,6 +7,9 @@ import { evaluate } from '../src/screener/valuation.js'
 import { today, sentinels, plusDays } from '../src/screener/watch.js'
 import type { AnalysisTask } from '../src/services/tasks.js'
 
+import { mergeStrict } from '../src/screener/scan-checks.js'
+import type { Scan } from '../src/screener/market.js'
+import { cohorts } from '../src/screener/cohorts.js'
 const lii = presets.find((t) => t.symbol === 'LII')!
 if (lii.model_type !== 'fcff_dcf') throw Error('fixture')
 const t = { ...lii, bridge: { ...lii.bridge, bs_date: today() } }
@@ -105,4 +108,60 @@ test('only newly completed reports enter the intake queue, independent of publis
   assert.equal(completed(new Map([[task.symbol, 'new']]), [{ ...task, pendingPush: true }]).size, 0)
   for (const status of ['analyzing', 'failed', 'waiting'] as const)
     assert.equal(completed(new Map(), [{ ...task, status }]).size, 0)
+})
+
+test('same-period strict rejection survives loose, partial and later-period scans and never clears P0', () => {
+  const period = today()
+  const row = { symbol: t.symbol, report_end: period, passed: false, fail_reasons: ['周期高点'] }
+  const sheet = { generated_at: period, strict: true, passed: [], rejected: [row] } as unknown as Scan
+  const rejected = mergeStrict({}, sheet)
+  const pass = { ...sheet, passed: [{ ...row, passed: true }], rejected: [] } as unknown as Scan
+  const loose = mergeStrict(rejected, { ...pass, strict: false })
+  const limited = mergeStrict(loose, { ...pass, limit: 1 })
+  const other = mergeStrict(limited, {
+    ...pass,
+    passed: [{ ...pass.passed[0], report_end: plusDays(period, -90) }],
+  })
+  const blocked = decide({ ...input, strictChecks: other[t.symbol] })
+  assert.equal(blocked.gate, 'WATCHLIST')
+  assert.equal(blocked.actionable, false)
+  assert.match(blocked.hint, /周期高点/)
+  assert.ok(decide({ ...input, strictChecks: mergeStrict(other, pass)[t.symbol] }).actionable)
+  assert.equal(
+    decide({ ...input, strictChecks: other[t.symbol], signals: [{ ...signal, breached: true }] }).gate,
+    'VETO',
+  )
+  const auto = { ...v, evidence_tier: 'auto_screen' as const, mos_pct: 36 }
+  assert.equal(decide({ ...input, current: auto }).actionable, false)
+  assert.equal(decide({ ...input, current: { ...auto, mos_pct: 35 } }).actionable, true)
+})
+
+test('dated cohorts retain rejections, ignore other scans, and do not count missing or immature returns as zero', () => {
+  const scan_at = '2024-03-01 08:00:00',
+    report_end = '2023-12-31'
+  const scan = {
+    generated_at: scan_at,
+    strict: true,
+    stats: { scanned_target_count: 3 },
+    passed: [{ symbol: 'ABC', report_end, ni_b: 1, mkt_cap_b: 15 }],
+    rejected: [{ symbol: 'XYZ', report_end, ni_b: 2, mkt_cap_b: 30 }],
+  } as unknown as Scan
+  const result = cohorts(scan, [
+    {
+      symbol: 'ABC',
+      report_end,
+      scan_at,
+      through: '2025-03-01',
+      ni_next_4q_b: 1.5,
+      total_return_1y_pct: 0,
+      total_return_3y_pct: 10,
+    },
+    { symbol: 'XYZ', report_end, scan_at: '2024-01-10', through: '2025-03-01', total_return_1y_pct: 15 },
+  ])
+  const all = result.summary.find((r) => r.group === '全样本')!
+  assert.equal(all.count, 2)
+  assert.equal(result.missing, 1)
+  assert.deepEqual(all.ni_flat_mae_b, { n: 1, mean: 0.5 })
+  assert.deepEqual(all.return_1y_pct, { n: 1, mean: 0 })
+  assert.deepEqual(all.return_3y_pct, { n: 0, mean: null })
 })

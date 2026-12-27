@@ -261,7 +261,7 @@ export function ModelControls({ d, p, set, active, children }: Props & { childre
           <span className={Math.abs(total - 100) < 1e-7 ? 'green' : 'negative'}>合计 {num(total)}%</span>
         </summary>
         <div className="fields weights">{probability.map(render)}</div>
-        <small>仅改变概率加权价值，IRR 反解使用基准情景。</small>
+        <small>仅改变概率加权价值，隐含折现率采用基准现金流反推。</small>
       </details>
       <details className="lab-expand">
         <summary>参数来源与原值</summary>
@@ -366,7 +366,7 @@ export function Comparison({
                     <strong>{pct(v.mos_pct)}</strong>
                   </div>
                   <div>
-                    <small>基准隐含 IRR</small>
+                    <small>基准隐含折现率</small>
                     <strong>
                       {v.irr_bound}
                       {pct(v.strict_perp_irr_pct)}
@@ -374,7 +374,7 @@ export function Comparison({
                   </div>
                 </div>
                 <small>
-                  加权 {num(v.pw_val)} · 十年 IRR {pct(v.fixed_mult_irr_pct)}
+                  加权 {num(v.pw_val)} · 固定倍数回报简式 {pct(v.fixed_mult_irr_pct)}
                 </small>
                 {m !== (d.target.lab?.origin.model_type ?? d.target.model_type) && (
                   <p>跨模型试算 · 请核对可比性及现金流口径</p>
@@ -477,7 +477,7 @@ export function Matrix({ d, t, price }: { d: Detail; t: Target; price: number })
             <b>{pct(focus.mos_pct)}</b>
           </div>
           <div className="between">
-            <span>基准隐含 IRR</span>
+            <span>基准隐含折现率</span>
             <b>
               {focus.irr_bound}
               {pct(focus.strict_perp_irr_pct)}
@@ -485,7 +485,7 @@ export function Matrix({ d, t, price }: { d: Detail; t: Target; price: number })
           </div>
         </div>
       )}
-      <p>点选仅查看试算。IRR 由价格和现金流反推，单改折现率通常只影响估值。</p>
+      <p>点选仅查看试算。隐含折现率由价格和现金流反推，单改折现率通常只影响估值。</p>
     </div>
   )
 }

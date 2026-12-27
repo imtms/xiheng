@@ -62,7 +62,7 @@ export function alerts(
         )
         .map(
           (r) =>
-            `${r.symbol} ${r.name} · ${r.currency} ${r.price} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}% · 10Y IRR ${r.fixed_mult_irr_pct}%`,
+            `${r.symbol} ${r.name} · ${r.currency} ${r.price} · MoS ${r.mos_pct}% · 隐含折现率 ${r.strict_perp_irr_pct}% · 固定倍数回报简式 ${r.fixed_mult_irr_pct}%`,
         )
       if (lines.length)
         out.push(
@@ -105,7 +105,7 @@ export function alerts(
   } else {
     next.factors = {}
   }
-  if (cfg.notify_on_new_scan_candidates && extra?.scan?.passed?.length) {
+  if (cfg.notify_on_new_scan_candidates && extra?.scan?.version === policy.version && extra.scan.passed.length) {
     const seen = new Set(previous.scan_candidates || [])
     const fresh = extra.scan.passed.filter((r) => force || !seen.has(r.symbol))
     if (fresh.length)
@@ -118,8 +118,8 @@ export function alerts(
               (r) =>
                 `${r.symbol} ${r.name}` +
                 (r.mos_pct != null ? ` · MoS ${r.mos_pct}%` : '') +
-                (r.strict_perp_irr_pct != null ? ` · IRR ${r.strict_perp_irr_pct}%` : '') +
-                ` · 优先分 ${r.triage_score}`,
+                (r.strict_perp_irr_pct != null ? ` · 隐含折现率 ${r.strict_perp_irr_pct}%` : '') +
+                ` · 优先分 ${r.triage_score} · ${r.draft_verdict || "待复核"}`,
             )
             .join('\n'),
         ),

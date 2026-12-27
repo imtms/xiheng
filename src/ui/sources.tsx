@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { isReviewDue } from '../lib/review.js'
-import { symbolKey } from '../screener/model.js'
+import { symbolKey, policy } from '../screener/model.js'
 import { figureColumns, Evidence } from './comparison.js'
 import type { Scan, ScanRow } from '../screener/market.js'
 import {
@@ -23,6 +23,10 @@ import {
 } from './common.js'
 
 import type { Monitor } from '../screener/portfolio.js'
+function scanWarnings(row: ScanRow) {
+  return [...new Set([...row.warnings, ...(row.overfit_warnings || [])])]
+}
+
 export type Actions = {
   launch: (s: string) => void
   queue: { known: Set<string>; add: typeof queueAnalysis }
@@ -74,7 +78,8 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
       revision,
       symbols: rs.map((r) => r.symbol),
     })
-    const msg = '已加入候选 ' + result.added.length + ' 只，未带入 ' + (rs.length - result.added.length) + ' 只'
+    const msg =
+      '已加入候选 ' + result.added.length + ' 只，未带入 ' + (rs.length - result.added.length) + ' 只'
     onMonitor?.(result.monitor, msg)
     return msg
   }
@@ -101,10 +106,13 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
     setRatingMsg('正在导入外部评级…')
     try {
       const csv = await file.text()
-      const res = await api<{ imported: number; total: number; matched_targets: string[] }>('ratings/import', {
-        csv,
-        source: 'Morningstar',
-      })
+      const res = await api<{ imported: number; total: number; matched_targets: string[] }>(
+        'ratings/import',
+        {
+          csv,
+          source: 'Morningstar',
+        },
+      )
       await load()
       onMonitor?.(await api<Monitor>('monitor'), '外部评级已同步')
       setRatingMsg(
@@ -212,7 +220,8 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
         {stats && (
           <div className="between wrap">
             <p>
-              原始扫描统计 {scan?.generated_at}
+              原始扫描统计 {scan?.generated_at} ·{' '}
+              {scan?.version === policy.version ? '策略 ' + scan.version : '历史策略，仅供对照，请重新扫描'}
               {scan?.passed.some((r) => r.rebuilt)
                 ? ' · 旧快照补算' + (!scan.macro ? '（当前宏观参数）' : '')
                 : ''}{' '}
@@ -234,7 +243,7 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                 {dismissed ? '返回扫描结果' : '已移出 · ' + hidden}
               </button>
             )}
-            {!dismissed && !!scan?.passed.length && (
+            {!dismissed && scan?.version === policy.version && !!scan.passed.length && (
               <button
                 className="primary"
                 disabled={busy || job?.running || revision == null}
@@ -260,7 +269,11 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                 : [
                     {
                       label: '加入候选',
-                      can: (r) => r.passed && !r.valuation_error && !existing.has(symbolKey(r.symbol)),
+                      can: (r) =>
+                        scan.version === policy.version &&
+                        r.passed &&
+                        !r.valuation_error &&
+                        !existing.has(symbolKey(r.symbol)),
                       confirm: (rs) =>
                         '将 ' + rs.length + ' 只通过初筛的标的加入候选？已移出研究的标的将重新加入。',
                       run: importRows,
@@ -274,7 +287,9 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                       label: '移出本次扫描',
                       danger: true,
                       confirm: (rs) =>
-                        '移出本次扫描中的 ' + rs.length + ' 只？可从已移出列表恢复，不影响已有研究或下次扫描。',
+                        '移出本次扫描中的 ' +
+                        rs.length +
+                        ' 只？可从已移出列表恢复，不影响已有研究或下次扫描。',
                       run: changeList,
                     },
                   ]
@@ -295,7 +310,8 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
             options: {
               初估值得精算: (r) => r.passed && r.draft_verdict === '初估值得精算',
               '安全边际 > 0%': (r) => r.passed && (r.mos_pct ?? -100) > 0,
-              存在预警: (r) => r.warnings.length > 0,
+              存在预警: (r) => scanWarnings(r).length > 0,
+              资料待核: (r) => !!r.data_gaps?.length,
             },
           }}
           defaultFilter={dismissed ? '' : '已通过'}
@@ -315,7 +331,7 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
               ? ([
                   ['初估结论', (r) => r.draft_verdict || '—', (r) => r.draft_verdict],
                   [
-                    '零增长底',
+                    '零增长情景',
                     (r) =>
                       r.zero_growth_val != null
                         ? `${num(r.zero_growth_val)} (${pct(r.zero_growth_mos_pct)})`
@@ -357,15 +373,51 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                       ? '估值异常'
                       : r.fail_reasons.length
                         ? r.fail_reasons.length + ' 项未通过'
-                        : r.warnings.length
-                          ? r.warnings.length + ' 项预警'
+                        : scanWarnings(r).length
+                          ? scanWarnings(r).length + ' 项预警'
                           : '查看依据'}
                   </summary>
                   {r.valuation_error && <p>{r.valuation_error}</p>}
                   {r.report_end} · {r.indices.join(' / ')}
-                  {[...r.fail_reasons, ...r.warnings, ...(r.overfit_warnings || [])].map((s, i) => (
-                    <p key={i}>{s}</p>
+                  {r.fail_reasons.map((s, i) => (
+                    <p className="negative" key={i}>
+                      未通过 · {s}
+                    </p>
                   ))}
+                  {scanWarnings(r).map((s) => (
+                    <p key={s}>复核 · {s}</p>
+                  ))}
+                  {(r.data_notes || []).map((s) => (
+                    <p key={s}>提示 · {s}</p>
+                  ))}
+                  {r.income_tag && (
+                    <p>
+                      {r.income_tag} · {r.statement_currency} · 利润 {r.income_period} · 经营现金流{' '}
+                      {r.cfo_period || '—'} · 披露 {r.filing_date || '—'}
+                    </p>
+                  )}
+                  {!r.is_financial && !r.quick_only && (
+                    <p>
+                      TTM 营收同比 {pct(r.recent_rev_yoy_pct)} · 利润率变化 {num(r.opm_trend_pp)} 个百分点 ·
+                      累计现金转化 {pct(r.cum_fcf_to_ni_pct)}（{r.fcf_years ?? '—'} 年） · 分配{' '}
+                      {pct(r.shareholder_payout_pct)}（{r.payout_basis || '口径未记录'}）
+                    </p>
+                  )}
+                  {r.stress && (
+                    <p>
+                      每股压力估值（相对基准变化） · 经营下行 {num(r.stress.operating.value)}（
+                      {num(r.stress.operating.delta)}） · 扩产 {num(r.stress.investment.value)}（
+                      {num(r.stress.investment.delta)}） · 前瞻盈利 {num(r.stress.forward.value)}（
+                      {num(r.stress.forward.delta)}） · 联合 {num(r.stress.combined.value)}（
+                      {num(r.stress.combined.delta)}）
+                    </p>
+                  )}
+                  {r.holder_irr_pct != null && (
+                    <p>
+                      十年股东现金流情景 IRR {pct(r.holder_irr_pct)} · 退出倍数不变，留存现金期末按{' '}
+                      {pct(policy.stage1_forensic_rules.retained_fcf_haircut * 100)} 回收
+                    </p>
+                  )}
                 </details>
               ),
             ],
@@ -384,7 +436,7 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                     <button className="link" onClick={() => open(r.symbol)}>
                       打开研究
                     </button>
-                  ) : r.passed && !r.valuation_error ? (
+                  ) : r.passed && !r.valuation_error && scan.version === policy.version ? (
                     <button disabled={busy} onClick={() => add(r.symbol, 'scan')}>
                       仅做初估
                     </button>
@@ -626,7 +678,7 @@ export function Library({
           可带入: eligible,
           已在研究: known,
           仅查阅: (r) => !!r.report && !known(r) && !convertible(r.report),
-          '隐含 IRR > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
+          '隐含折现率 > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
         },
       }}
       columns={[
@@ -639,7 +691,8 @@ export function Library({
               <div className="task-cell">
                 <span
                   className={
-                    'badge ' + (t.status === 'failed' ? 'danger' : t.status === 'ready' ? 'positive' : 'watch')
+                    'badge ' +
+                    (t.status === 'failed' ? 'danger' : t.status === 'ready' ? 'positive' : 'watch')
                   }
                 >
                   {labels[t.status]}
@@ -665,7 +718,9 @@ export function Library({
               <details className="detail">
                 <summary className={due(r) ? 'negative' : ''}>
                   {due(r)
-                    ? '逾期 ' + Math.floor((Date.now() - Date.parse(r.task.nextReviewAt)) / 86400000) + ' 天 · '
+                    ? '逾期 ' +
+                      Math.floor((Date.now() - Date.parse(r.task.nextReviewAt)) / 86400000) +
+                      ' 天 · '
                     : ''}
                   {date(r.task.nextReviewAt)}
                 </summary>
@@ -678,7 +733,7 @@ export function Library({
           (r) => r.task?.nextReviewAt,
         ],
         ...figureColumns<RecordRow>((r) => priceDay(r.priceDate)).filter(
-          ([label]) => more || ['基准估值', '基准隐含 IRR'].includes(label),
+          ([label]) => more || ['基准估值', '基准隐含折现率'].includes(label),
         ),
         ...(more
           ? ([

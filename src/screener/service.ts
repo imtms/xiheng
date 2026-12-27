@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto'
+import { mergeStrict, type StrictChecks } from './scan-checks.js'
 import type { Evidence } from './workflow.js'
 import { mkdirSync, rmdirSync, statSync } from 'node:fs'
 import {
   now,
+  policy,
   round,
   ticker,
   symbolKey,
@@ -25,7 +28,15 @@ import {
   type MonitorOptions,
   type State,
 } from './portfolio.js'
-import { today, validDay, plusDays, observeMetrics, priceMetric, observation, type MetricMap } from './watch.js'
+import {
+  today,
+  validDay,
+  plusDays,
+  observeMetrics,
+  priceMetric,
+  observation,
+  type MetricMap,
+} from './watch.js'
 import {
   ahPairs,
   financials,
@@ -45,6 +56,30 @@ import { values, type Changes } from './calibration.js'
 import { evaluate, filingStatus, modelPeriod } from './valuation.js'
 
 export class Conflict extends Error {}
+const scanPath = 'runs/latest_scan.json'
+const checkPath = 'runs/strict_checks.json'
+
+export function strictChecks() {
+  return read<StrictChecks | null>(checkPath, null) ?? mergeStrict({}, read<Scan | null>(scanPath, null))
+}
+
+export function persistScan(sheet: Scan) {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  const lock = stateDir + '/.write'
+  acquireLock(lock)
+  try {
+    const previous = read<Scan | null>(scanPath, null)
+    const archive = (s: Scan) =>
+      save('runs/history/' + s.generated_at.replace(/[^0-9]/g, '') + '-' + randomUUID() + '.json', s)
+    if (previous && !previous.version) archive(previous)
+    archive(sheet)
+    save(checkPath, mergeStrict(strictChecks(), sheet))
+    if (!previous || previous.generated_at <= sheet.generated_at) save(scanPath, sheet)
+  } finally {
+    rmdirSync(lock)
+  }
+}
+
 export function load() {
   return stateSchema.parse(read('portfolio.json', initial()))
 }
@@ -114,7 +149,10 @@ export function commit(state: State, expected: number, opts?: MonitorOptions, ac
       throw new Conflict('数据已更新，请刷新后重试')
     const next = stateSchema.parse({ ...state, revision: expected + 1 })
     checkTransition(current, next, action)
-    const report = monitor(next, undefined, opts ?? { ratings: loadExternalRatings() })
+    const report = monitor(next, undefined, {
+      ...(opts ?? { ratings: loadExternalRatings() }),
+      strictChecks: strictChecks(),
+    })
     if (action && action !== 'initial-import' && action.status === 'verified') {
       const prior = targets(current)
       for (const symbol of action.symbols) {
@@ -152,7 +190,11 @@ export async function decisionInputs(state = load()) {
 
 export async function monitorWithContext(markets?: string[]) {
   const state = load()
-  return monitor(state, markets, { ratings: loadExternalRatings(), evidence: await decisionInputs(state) })
+  return monitor(state, markets, {
+    ratings: loadExternalRatings(),
+    evidence: await decisionInputs(state),
+    strictChecks: strictChecks(),
+  })
 }
 
 export async function sources(raw: string, state = load()) {
@@ -160,9 +202,10 @@ export async function sources(raw: string, state = load()) {
   const target = targets(state).get(symbol)
   const quote = target && state.quotes[target.quote_code]
   const sheet = latestScan(state)
-  const row = sheet?.passed.find((r) => r.symbol === symbol) ?? sheet?.rejected.find((r) => r.symbol === symbol)
+  const row =
+    sheet?.passed.find((r) => r.symbol === symbol) ?? sheet?.rejected.find((r) => r.symbol === symbol)
   let assumptions
-  if (row?.passed && sheet && !row.valuation_error) {
+  if (row?.passed && sheet?.version === policy.version && !row.valuation_error) {
     try {
       assumptions = values(scanTarget(row, sheet.macro || state.macro, sheet.generated_at))
     } catch {
@@ -213,7 +256,11 @@ export async function detail(symbol: string) {
   const date = valuationDate(target, quote, state.generated_at)
   const linked = await sources(target.symbol, state)
   const report_updated = newerReport(target, linked.report?.listing.valuationGeneratedAt)
-  const view = monitor(state, undefined, { ratings, evidence: await decisionInputs(state) })
+  const view = monitor(state, undefined, {
+    ratings,
+    evidence: await decisionInputs(state),
+    strictChecks: strictChecks(),
+  })
   const ah = view.ah_arbitrage.find((a) => a.symbol === target.symbol)
   const decision = [...view.ranked, ...view.draft_ranked].find((r) => r.symbol === target.symbol)!.decision
   return {
@@ -339,6 +386,7 @@ export function latestScan(state = load(), dismissed = false) {
     row.indices ??= []
     if (ratings[row.symbol]) row.external_rating = ratings[row.symbol]
     if (
+      sheet.version === policy.version &&
       row.passed &&
       !row.valuation_error &&
       (row.pw_val == null ||
@@ -363,6 +411,7 @@ export function latestScan(state = load(), dismissed = false) {
   return sheet
 }
 export function fromScan(row: ScanRow, sheet: Scan, state: State) {
+  if (sheet.version !== policy.version) throw Error('历史扫描仅供对照，请按当前策略重新扫描')
   if (!row.passed || row.valuation_error) throw Error(row.valuation_error || '扫描未通过')
   const target = scanTarget(row, sheet.macro || state.macro, sheet.generated_at)
   if (target.market === 'CN' && !target.ah_pair_code) target.ah_pair_code = lookupAhPair(target.symbol)
@@ -567,6 +616,7 @@ export function addBatchFromScan(opts?: {
   )
     throw new Conflict('扫描或研究已更新，请刷新')
   if (!sheet?.passed.length) throw Error('尚无可用的扫描结果，请先运行财务扫描')
+  if (sheet.version !== policy.version) throw Error('历史扫描仅供对照，请按当前策略重新扫描')
   const existing = targets(state)
   const ratings = loadExternalRatings()
   const removed = new Set(state.removedSymbols)
@@ -596,7 +646,8 @@ export function addBatchFromScan(opts?: {
       /* Skip malformed scan row */
     }
   }
-  if (!added.length) return { added: [], monitor: monitor(state, undefined, { ratings }) }
+  if (!added.length)
+    return { added: [], monitor: monitor(state, undefined, { ratings, strictChecks: strictChecks() }) }
   state.removedSymbols = [...removed]
   const report = commit(state, state.revision, { ratings })
   return { added, monitor: report }
@@ -758,7 +809,9 @@ export async function syncAllReports(
   const liveQuotes = await getQuotes(toQuote).catch(() => ({}) as Record<string, Quote>)
   for (const item of staged) {
     const q = liveQuotes[item.target.quote_code] ||
-      (state.quotes[item.target.quote_code]?.historical ? undefined : state.quotes[item.target.quote_code]) || {
+      (state.quotes[item.target.quote_code]?.historical
+        ? undefined
+        : state.quotes[item.target.quote_code]) || {
         price: item.fallbackPrice,
         via: 'report' as const,
         as_of: item.priceDate,
@@ -806,7 +859,13 @@ export async function refreshStaleFinancials(maxDays = 120) {
       details.push(row.symbol + ' · ' + (error instanceof Error ? error.message : '财报请求失败'))
     }
   }
-  return { refreshed, unchanged, failed, details, monitor: stale.length ? await monitorWithContext() : report }
+  return {
+    refreshed,
+    unchanged,
+    failed,
+    details,
+    monitor: stale.length ? await monitorWithContext() : report,
+  }
 }
 
 // Refresh live SEC/Eastmoney financial snapshot & auto_metric sentinels without altering manual valuation inputs.
@@ -818,7 +877,7 @@ export async function refreshFinancials(
   const existing = find(state, rawSymbol)
   const verified = existing.review_status === 'verified'
   // A target can leave final review while an earlier symbol is being refreshed.
-  if (watchOnly && !verified) return monitor(state)
+  if (watchOnly && !verified) return monitor(state, undefined, { strictChecks: strictChecks() })
   const book = verified ? state.watches?.[existing.symbol] : undefined
   const needsPrice = watchOnly && book?.entries?.some((e) => !e.paused && priceMetric(e.rule))
   const q =
@@ -862,7 +921,8 @@ export async function refreshFinancials(
       fcf_to_ni_pct: snap.market === 'HK' ? null : metricMap.fcf_to_ni_pct,
       nd_ebitda: snap.market === 'US' && aligned ? metricMap.nd_ebitda : null,
       roe_pct: aligned && equity > 0 ? round((100 * snap.ni_b) / equity, 2) : null,
-      rote_pct: aligned && snap.market !== 'HK' && tangible > 0 ? round((100 * snap.ni_b) / tangible, 2) : null,
+      rote_pct:
+        aligned && snap.market !== 'HK' && tangible > 0 ? round((100 * snap.ni_b) / tangible, 2) : null,
     },
     end,
     '财报',
@@ -898,6 +958,8 @@ export async function refreshFinancials(
       ...(snap.market === 'HK' ? { reported_opm_pct: snap.reported_opm_pct } : {}),
       checked_at: now(),
     },
+    screen_risks: fresh.screen_risks,
+    strict_failures: fresh.strict_failures,
     financial_source: fresh.financial_source,
     sentinels: updatedSentinels,
   }
@@ -1041,7 +1103,8 @@ export function forensicBriefFor(rawSymbol: string): string | undefined {
     const state = load()
     const target = targets(state).get(sym)
     const sheet = latestScan(state)
-    const scanRow = sheet?.passed.find((r) => r.symbol === sym) || sheet?.rejected.find((r) => r.symbol === sym)
+    const scanRow =
+      sheet?.passed.find((r) => r.symbol === sym) || sheet?.rejected.find((r) => r.symbol === sym)
     const rating = loadExternalRatings()[sym] || target?.external_rating
     const parts: string[] = []
     if (target) {

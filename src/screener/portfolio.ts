@@ -1,3 +1,4 @@
+import type { StrictChecks } from './scan-checks.js'
 import { decide, type Evidence } from './workflow.js'
 import { sentinels, watchSchema } from './watch.js'
 import { z } from 'zod'
@@ -141,6 +142,7 @@ export function audit(items: Evaluation[]) {
 }
 const order = Object.keys(gateNames)
 export type MonitorOptions = {
+  strictChecks?: StrictChecks
   ratings?: Record<string, ExternalRating>
   evidence?: Map<string, Evidence>
 }
@@ -187,6 +189,7 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
       }
     const decision = decide({
       target: t,
+      strictChecks: opts?.strictChecks?.[symbolKey(t.symbol)],
       preset,
       evidence,
       current,

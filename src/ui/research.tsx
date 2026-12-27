@@ -8,7 +8,18 @@ import { gateNames, evaluate, type Evaluation } from '../screener/valuation.js'
 import type { Detail } from '../screener/service.js'
 import type { Monitor } from '../screener/portfolio.js'
 import type { TechnicalSnapshot } from '../screener/market.js'
-import { api, convertible, errorText, num, pct, Modal, Preview, date, priceDay, type Saved } from './common.js'
+import {
+  api,
+  convertible,
+  errorText,
+  num,
+  pct,
+  Modal,
+  Preview,
+  date,
+  priceDay,
+  type Saved,
+} from './common.js'
 
 export const businesses = { cash_cow: '现金牛', cyclical_leader: '周期龙头', compounder: '复利型' }
 export function Gate({ v }: { v: Evaluation }) {
@@ -57,16 +68,35 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
           <b>{pct(v.mos_pct)}</b>
         </div>
         <div className="between">
-          <span>基准隐含 IRR</span>
+          <span>基准隐含折现率</span>
           <b>
             {v.irr_bound}
             {pct(v.strict_perp_irr_pct)}
           </b>
         </div>
         <div className="between">
-          <span>恒定倍数 10Y IRR</span>
+          <span>固定倍数回报简式</span>
           <b>{pct(v.fixed_mult_irr_pct)}</b>
         </div>
+        {v.holder_irr_pct != null && (
+          <div className="between">
+            <span>十年股东现金流情景 IRR</span>
+            <b>{pct(v.holder_irr_pct)}</b>
+          </div>
+        )}
+        {v.unanchored_oe_val != null && (
+          <small>所有者收益未校准值 {num(v.unanchored_oe_val)}。校准锚与基准同源，不能独立验证估值。</small>
+        )}
+        {v.stress && (
+          <small>
+            稳态零增长 {num(v.zero_growth_val)} · 经营下行 {num(v.stress.operating.value)} · 扩产{' '}
+            {num(v.stress.investment.value)} · 前瞻盈利 {num(v.stress.forward.value)} · 联合压力{' '}
+            {num(v.stress.combined.value)}
+          </small>
+        )}
+        {v.overfit_warnings.map((s) => (
+          <small key={s}>{s}</small>
+        ))}
         {v.implied_10y_rev_cagr_pct != null && (
           <div className="between">
             <span>隐含 10Y 营收增速</span>
@@ -77,7 +107,7 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
           </div>
         )}
         <div className="between">
-          <span>折现率 / 超额回报</span>
+          <span>要求折现率 / 隐含利差</span>
           <b>
             {pct(v.hurdle_rate_pct)} / {pct(v.excess_irr_over_wacc_pct)}
           </b>
@@ -92,13 +122,13 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
         </div>
       </div>
       <small>
-        调整前基准 {num(original.base_val)} · 基准隐含 IRR {original.irr_bound}
+        调整前基准 {num(original.base_val)} · 基准隐含折现率 {original.irr_bound}
         {pct(original.strict_perp_irr_pct)}
       </small>
       <p>
         Gate 1 参考价 {num(v.gate1_price)}　Gate 2 参考价 {num(v.gate2_price)}
       </p>
-      <small>参考价仅考虑安全边际和基准隐含 IRR。最终结论还受商业模式、AI 防御和十年回报约束。</small>
+      <small>参考价仅考虑安全边际和基准隐含折现率。最终结论还受商业模式、AI 防御和十年回报约束。</small>
     </>
   )
 }
@@ -254,7 +284,11 @@ export function Research({
       )
     )
       return
-    if (verified && status === 'draft' && !confirm('退回候选后停止跟踪证伪，保留观察条件和历史记录。继续吗？'))
+    if (
+      verified &&
+      status === 'draft' &&
+      !confirm('退回候选后停止跟踪证伪，保留观察条件和历史记录。继续吗？')
+    )
       return
     if (
       status === 'verified' &&
@@ -329,7 +363,7 @@ export function Research({
             <p>{d.decision.reasons.join('；') || d.decision.hint}</p>
             {d.decision.reviewNote && <p>{d.decision.reviewNote}</p>}
             <small>
-              估值基准期末 {d.decision.period || '未知'} · 原始基准隐含 IRR {d.decision.source_bound}
+              估值基准期末 {d.decision.period || '未知'} · 原始基准隐含折现率 {d.decision.source_bound}
               {pct(d.decision.source_irr)} · 模拟价不参与判断
             </small>
             {d.work && (
@@ -481,8 +515,8 @@ export function Research({
               {t.forensic_summary && (
                 <details>
                   <summary>
-                    财报期末 {t.forensic_summary.report_end} · ROIC {t.forensic_summary.roic_pct ?? '—'}% · ROE{' '}
-                    {t.forensic_summary.roe_pct ?? '—'}%
+                    财报期末 {t.forensic_summary.report_end} · ROIC {t.forensic_summary.roic_pct ?? '—'}% ·
+                    ROE {t.forensic_summary.roe_pct ?? '—'}%
                   </summary>
                   {Object.entries(t.forensic_summary).map(([k, x]) => (
                     <Fact key={k} field={k} value={x} currency={t.currency} />

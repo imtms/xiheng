@@ -192,7 +192,10 @@ function parseWikiTable(html: string, symbolCol: number, nameCol: number, sector
   const table = html.match(/<table[^>]*id="constituents"[^>]*>([\s\S]*?)<\/table>/i)?.[1] || html
   for (const tr of table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
     const cells = [...tr[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((m) =>
-      m[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim(),
+      m[1]
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .trim(),
     )
     const sym = cells[symbolCol]
     if (sym && /^[A-Z]{1,5}([.-][A-Z])?$/.test(sym)) {
@@ -330,6 +333,7 @@ export type FinancialOptions = {
   macro?: Macro
   refresh?: boolean
   quickCn?: boolean
+  scanStrict?: boolean
   meta?: { name?: string; sector?: string }
   fxToUsd?: Record<string, number>
 }
@@ -374,14 +378,36 @@ export async function financials(
       const cik = ciks[symbol] || ciks[symbol.replace('-', '')]
       if (!cik) return null
       await wait('US')
-      facts = await json<CompanyFacts>(
-        `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`,
-        secAgent,
-      )
+      facts = await json<CompanyFacts>(`https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`, secAgent)
       save(cacheFile, facts)
     }
     const fxToUsd = { CNY: 1 / macro.usd_cny, HKD: macro.hkd_cny / macro.usd_cny, ...(opts.fxToUsd || {}) }
-    return usSnapshot(symbol, quote.price, facts, quote.total_mcap_b, fxToUsd)
+    const sector =
+      opts.meta?.sector ||
+      (opts.scanStrict == null
+        ? policy.universe.us_indices
+            .map(
+              ({ code }) =>
+                read<Security[]>('cache/us_index_' + code + '.json', [], 72).find(
+                  (row) => row.symbol === symbol,
+                )?.sector,
+            )
+            .find(Boolean)
+        : undefined)
+    const snap = usSnapshot(symbol, quote.price, facts, quote.total_mcap_b, fxToUsd, {
+      name: opts.meta?.name || quote.name,
+      sector,
+    })
+    if (!snap || (opts.scanStrict != null && !screen(snap, { strict: opts.scanStrict }).passed)) return snap
+    const eps = await forwardEpsCheck(symbol, opts.refresh)
+    return {
+      ...snap,
+      ...eps,
+      data_notes: [
+        ...(snap.data_notes || []),
+        eps.forward_status + ' · ' + eps.forward_period + ' · ' + eps.forward_checked_at,
+      ],
+    }
   }
 
   const report = async (type: string, size: number) => {
@@ -394,8 +420,17 @@ export async function financials(
 
   const cacheFile = `cache/fin_cn_${symbol}.json`
   const cached = opts.refresh ? null : read<Statement[][] | null>(cacheFile, null, 24)
-  if (cached && cached.length === 4) {
-    return cnSnapshot(symbol, quote.price, cached[0], cached[1], cached[2], cached[3], quote.total_mcap_b, opts.meta)
+  if (validCnCache(cached)) {
+    return cnSnapshot(
+      symbol,
+      quote.price,
+      cached[0],
+      cached[1],
+      cached[2],
+      cached[3],
+      quote.total_mcap_b,
+      opts.meta,
+    )
   }
 
   // Two-stage CN fetch: pull MAINFINADATA first; during scan(), skip 3 statements if Stage 0 already rejects.
@@ -414,12 +449,43 @@ export async function financials(
   return cnSnapshot(symbol, quote.price, main, balance, income, cashFlow, quote.total_mcap_b, opts.meta)
 }
 
-async function forwardEpsCheck(symbol: string, refresh = false): Promise<number | null> {
+// Raw statements are versioned by their fetch contract. Previously cached 24/4/24/8 windows are insufficient.
+export function validCnCache(cached: Statement[][] | null): cached is Statement[][] {
+  return (
+    !!cached &&
+    cached.length === 4 &&
+    [32, 12, 32, 32].every((n, i) => {
+      const rows = cached[i]
+      return (
+        Array.isArray(rows) &&
+        rows.length >= n &&
+        rows[0].REPORT_DATE === cached[0]?.[0]?.REPORT_DATE &&
+        rows.slice(0, n).every((r, j) => {
+          const end = String(r.REPORT_DATE).slice(0, 10)
+          if (!/^\d{4}-(03-31|06-30|09-30|12-31)$/.test(end)) return false
+          const distance = j
+            ? (Date.parse(String(rows[j - 1].REPORT_DATE).slice(0, 10)) - Date.parse(end)) / 86400000
+            : 0
+          return !j || (distance >= 89 && distance <= 93)
+        })
+      )
+    })
+  )
+}
+
+async function forwardEpsCheck(symbol: string, refresh = false) {
   const id = ticker(symbol)
-  if (id.market !== 'US') return null
-  const cacheFile = `cache/fwd_${id.symbol}.json`
-  const cached = refresh ? null : read<{ diff_pct: number | null } | null>(cacheFile, null, 24)
-  if (cached) return cached.diff_pct
+  const cacheFile = `cache/fwd_v3_${id.symbol}.json`
+  const cached = refresh
+    ? null
+    : read<{
+        forward_eps_vs_ttm_pct: number | null
+        forward_period: string
+        forward_status: string
+        forward_checked_at: string
+      } | null>(cacheFile, null, 24)
+  if (cached) return cached
+  const info = { forward_checked_at: now(), forward_period: 'Yahoo 未标示具体预测期' }
   try {
     const ySym = toYahooTicker(id.symbol)
     const summary = await yahooClient.quoteSummary(ySym, { modules: ['defaultKeyStatistics'] })
@@ -434,10 +500,15 @@ async function forwardEpsCheck(symbol: string, refresh = false): Promise<number 
       trailing > 0
         ? round(((forward - trailing) / trailing) * 100, 1)
         : null
-    save(cacheFile, { diff_pct })
-    return diff_pct
+    const result = {
+      ...info,
+      forward_eps_vs_ttm_pct: diff_pct,
+      forward_status: diff_pct == null ? '前瞻或过去 EPS 不可比' : '前瞻 EPS 相对 TTM ' + diff_pct + '%',
+    }
+    save(cacheFile, result)
+    return result
   } catch {
-    return null
+    return { ...info, forward_eps_vs_ttm_pct: null, forward_status: '前瞻 EPS 抓取失败' }
   }
 }
 
@@ -456,6 +527,11 @@ type AutoValuation = {
     strict_perp_irr_pct?: number | null
   }
   base_val?: number | null
+  stress?: ReturnType<typeof evaluate>['stress']
+  unanchored_oe_val?: number | null
+  holder_irr_pct?: number | null
+  risk_codes?: string[]
+  extreme_discount?: boolean
   zero_growth_val?: number | null
   zero_growth_mos_pct?: number | null
   overfit_warnings?: string[]
@@ -498,6 +574,11 @@ export function scanFigures(row: ScanRow, macro: Macro, at: string): AutoValuati
       valuation_date: ev.valuation_date,
       base_val: ev.base_val,
       zero_growth_val: ev.zero_growth_val,
+      stress: ev.stress,
+      unanchored_oe_val: ev.unanchored_oe_val,
+      holder_irr_pct: ev.holder_irr_pct,
+      risk_codes: ev.risk_codes,
+      extreme_discount: ev.extreme_discount,
       zero_growth_mos_pct: ev.zero_growth_mos_pct,
       overfit_warnings: ev.overfit_warnings,
       pw_val: ev.pw_val,
@@ -550,18 +631,23 @@ export async function scan(
   let done = 0
   let skippedByCap = 0
   const results: ScanRow[] = []
+  const missing: { symbol: string; reason: string }[] = []
   const iter = queue.values()
   async function processNext() {
     for (const item of iter) {
       try {
         const q = quotes[item.quote_code]
-        if (!q) continue
+        if (!q) {
+          missing.push({ symbol: item.symbol, reason: '缺少行情' })
+          continue
+        }
         // Fast quote-level market cap pre-filter (with 15% buffer) avoids unnecessary SEC/Eastmoney calls.
         const capFloor =
           item.market === 'US'
             ? policy.stage0_quality_screen.us.min_market_cap_usd_b
             : policy.stage0_quality_screen.cn.min_market_cap_cny_b
         if (q.total_mcap_b && q.total_mcap_b < capFloor * 0.85) {
+          missing.push({ symbol: item.symbol, reason: '市值预筛' })
           skippedByCap++
           continue
         }
@@ -569,16 +655,12 @@ export async function scan(
           cikMap: map,
           refresh,
           quickCn: true,
+          scanStrict: strict,
+          macro,
           meta: { name: item.name || q.name, sector: item.sector },
         })
         if (snap) {
-          let screened = screen(snap, { strict })
-          if (screened.passed && item.market === 'US') {
-            const fwdDiff = await forwardEpsCheck(item.symbol, refresh)
-            if (fwdDiff != null) {
-              screened = screen({ ...snap, forward_eps_vs_ttm_pct: fwdDiff }, { strict })
-            }
-          }
+          const screened = screen(snap, { strict })
           const name = item.name || q.name || item.symbol
           const row: ScanRow = {
             ...screened,
@@ -589,9 +671,9 @@ export async function scan(
             external_rating: ratings[item.symbol],
           }
           results.push(screened.passed ? { ...row, ...scanFigures(row, macro, generated_at) } : row)
-        }
+        } else missing.push({ symbol: item.symbol, reason: '财报或股本不可用' })
       } catch {
-        /* Individual missing reports count toward the disclosed coverage shortfall. */
+        missing.push({ symbol: item.symbol, reason: '抓取或财报解析失败' })
       } finally {
         onProgress?.(++done, queue.length)
       }
@@ -603,6 +685,11 @@ export async function scan(
   const rejected = results.filter((r) => !r.passed)
   return {
     generated_at,
+    completed_at: now(),
+    version: policy.version,
+    policy_snapshot: policy,
+    limit,
+    missing,
     macro,
     strict,
     passed,
@@ -627,10 +714,10 @@ export function rankPassed(rows: ScanRow[]) {
   return rows.sort(
     (a, b) =>
       verdictRank(a.draft_verdict) - verdictRank(b.draft_verdict) ||
-      cappedMos(b) - cappedMos(a) ||
-      (b.zero_growth_mos_pct ?? -999) - (a.zero_growth_mos_pct ?? -999) ||
+      (a.risk_codes?.length ?? a.warnings?.length ?? 0) - (b.risk_codes?.length ?? b.warnings?.length ?? 0) ||
       b.triage_score - a.triage_score ||
-      (b.fcf_ex_sbc_yield_pct ?? -99) - (a.fcf_ex_sbc_yield_pct ?? -99),
+      cappedMos(b) - cappedMos(a) ||
+      a.symbol.localeCompare(b.symbol),
   )
 }
 
@@ -712,7 +799,13 @@ export function computeTechnicals(
           : 'CONSOLIDATION'
 
   const flow_signal: TechnicalSnapshot['flow_signal'] =
-    udRatio == null ? 'NEUTRAL' : udRatio >= 1.25 ? 'ACCUMULATION' : udRatio <= 0.75 ? 'DISTRIBUTION' : 'NEUTRAL'
+    udRatio == null
+      ? 'NEUTRAL'
+      : udRatio >= 1.25
+        ? 'ACCUMULATION'
+        : udRatio <= 0.75
+          ? 'DISTRIBUTION'
+          : 'NEUTRAL'
 
   const pcVol = options?.putCallVol ?? null
   const pcOi = options?.putCallOi ?? null
@@ -757,9 +850,7 @@ export async function technicalCheck(rawSymbol: string, refresh = false): Promis
         indicators: { quote: { close?: (number | null)[]; volume?: (number | null)[] }[] }
       }[]
     }
-  }>(
-    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?interval=1d&range=1y`,
-  )
+  }>(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?interval=1d&range=1y`)
   const q = chart.chart.result?.[0]?.indicators?.quote?.[0]
   if (!q?.close?.length) throw Error('未获取到历史行情走势')
   const closes: number[] = []

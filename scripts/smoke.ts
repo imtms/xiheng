@@ -235,6 +235,16 @@ try {
       },
     }),
   )
+  // The legacy row must remain unchanged and cannot be imported as a new-policy result.
+  const legacy = (await screener('scan')).scan
+  assert.equal(legacy.passed[0].base_val, 145)
+  assert.equal(legacy.passed[0].pw_val, undefined)
+  assert.equal((await post('watchlist/add-batch', { symbols: ['DECK'] })).status, 400)
+  const currentScan = JSON.parse(await readFile(scanPath, 'utf8'))
+  currentScan.version = (await screener('policy')).version
+  currentScan.passed[0].cum_fcf_to_ni_pct = 98
+  currentScan.passed[0].fcf_years = 5
+  await writeFile(scanPath, JSON.stringify(currentScan))
   const scanned = (await screener('scan')).scan.passed[0]
   assert.ok(scanned.pw_val > 0)
   assert.equal((await screener('sources/DECK')).scan.row.base_val, scanned.base_val)

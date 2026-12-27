@@ -82,6 +82,8 @@ export const common = z.object({
   ai_wall: ai,
   real_factor: z.string(),
   moat_direction: z.string().default('stable'),
+  screen_risks: z.array(z.object({ code: z.string(), message: z.string() })).optional(),
+  strict_failures: z.array(z.string()).optional(),
   analysis_notes: z.array(z.string()).default([]),
   sentinels: z.array(sentinel).default([]),
   forensic_summary: z.record(z.string(), z.union([n, z.string(), z.null()])).optional(),

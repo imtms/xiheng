@@ -14,7 +14,12 @@ import {
 export const elapsedYears = (from: string, date: string) =>
   clamp((Date.parse(date) - Date.parse(from)) / 31557600000 || 0, 0, 1)
 const discount = (cash: number, rate: number, time: number) => cash / (1 + rate) ** time
-function enterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s: FCFF, date: string, override?: number) {
+function enterprise(
+  t: Extract<Target, { model_type: 'fcff_dcf' }>,
+  s: FCFF,
+  date: string,
+  override?: number,
+) {
   const r = override ?? s.wacc
   const b = t.bridge
   const report = s.report
@@ -35,7 +40,10 @@ function enterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s: FCFF, dat
     pv += discount(flow, r, report?.periods[i] ?? i + 0.5)
   }
   if (report) {
-    const tv = Math.max(0, (nopat * (1 + s.g) * (1 - clamp(s.g / s.ronic, 0, 0.95))) / Math.max(0.005, r - s.g))
+    const tv = Math.max(
+      0,
+      (nopat * (1 + s.g) * (1 - clamp(s.g / s.ronic, 0, 0.95))) / Math.max(0.005, r - s.g),
+    )
     const equity = pv + discount(tv, r, 10 + report.stub) + report.bridgeDelta + b.non_op_net - report.nonOp
     return (Math.max(0, equity) * (1 + (override ?? s.ke)) ** elapsedYears(b.bs_date, date)) / report.shares
   }
@@ -53,10 +61,73 @@ function zeroGrowthEnterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s:
   const zeroS: FCFF = {
     ...s,
     g: 0,
+    ebit_margins: Array(10).fill(s.ebit_margins[9]),
+    capex_pcts: Array(10).fill(s.da_pct),
     rev_growths: Array.from({ length: 10 }, () => 0),
   }
   return enterprise(t, zeroS, date)
 }
+// One-at-a-time sensitivities use the identical bridge, WACC and starting revenue.
+// Only the automatic model has the accounting inputs needed for these shocks.
+function sensitivities(t: Extract<Target, { model_type: 'fcff_dcf' }>, date: string, base: number) {
+  const s = t.scenarios.base
+  const fs = t.forensic_summary
+  const slide = clamp(-Number(fs?.opm_trend_pp ?? 0) * 0.004, 0, 0.025)
+  const eps = Number(fs?.forward_eps_vs_ttm_pct ?? 0)
+  const cyclic = t.business_type === 'cyclical_leader'
+  const pulse = t.screen_risks?.some((r) => r.code === 'construction')
+  const value = (operations: boolean, investment: boolean, forward: boolean) => {
+    const v = enterprise(
+      t,
+      {
+        ...s,
+        rev_growths: s.rev_growths.map((g, i) =>
+          operations && (i === 2 || i === 6)
+            ? Math.min(g, Math.max(-0.05, cyclic ? Math.min(g - 0.04, -0.03) : Math.min(g - 0.03, 0)))
+            : g,
+        ),
+        ebit_margins: s.ebit_margins.map((m, i) => {
+          const trough = i === 2 || i === 6 ? Math.min(cyclic ? 0.03 : 0.015, m * (cyclic ? 0.18 : 0.08)) : 0
+          const drift = i < 3 ? slide * (1 - i / 3) : 0
+          const shock = forward && i === 0 && eps <= -15 ? m * Math.min(0.3, -eps / 200) : 0
+          return m - Math.min(Math.max(m, 0), Math.max(shock, operations ? trough + drift : 0))
+        }),
+        capex_pcts: s.capex_pcts.map((x, i) => (investment && pulse && i < 3 ? x + 0.015 : x)),
+      },
+      date,
+    )
+    return { value: round(v), delta: round(v - base) }
+  }
+  return {
+    operating: value(true, false, false),
+    investment: value(false, true, false),
+    forward: value(false, false, true),
+    combined: value(true, true, true),
+  }
+}
+
+// Fixed exit multiple, annual net cash distributions and retained cash realised at year ten.
+// Do not apply a second haircut to the enterprise DCF.
+function holderReturn(t: Extract<Target, { model_type: 'fcff_dcf' }>, price: number) {
+  const payout = t.forensic_summary?.shareholder_payout_pct
+  if (typeof payout !== 'number' || payout < 0 || t.dist_oe0 <= 0) return null
+  const paid = clamp(payout / 100, 0, 1)
+  const kept = (1 - paid) * policy.stage1_forensic_rules.retained_fcf_haircut
+  const annual = t.dist_oe0 / (paid + kept) / t.bridge.diluted_shares
+  const pv = (r: number) => {
+    let retained = 0,
+      cash = 0
+    for (let i = 1; i <= 10; i++) {
+      const f = annual * (1 + t.fixed_g10) ** i
+      cash += discount(f * paid, r, i)
+      retained += f * kept
+    }
+    return cash + discount(price * (1 + t.fixed_g10) ** 10 + retained, r, 10)
+  }
+  const r = solveBisection(pv, price, -0.9, 2, false)
+  return r == null ? null : round(100 * r)
+}
+
 function implied10yRevCagr(
   t: Extract<Target, { model_type: 'fcff_dcf' }>,
   price: number,
@@ -148,6 +219,7 @@ function projection(t: Target, price: number, date: string, hkd: number) {
     o.workspace_bull_anchor ||
     owner({ ...o, g1_5: o.g1_5 + 0.015, g6_10: o.g6_10 + 0.01 }, o.ke_bull, fx) * scale
   return {
+    raw,
     value: (r = o.ke_base) => owner(o, r, fx) * scale,
     bear,
     bull,
@@ -254,28 +326,26 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     t.model_type === 'oe_anchor'
       ? (t.oe_params.probabilities ?? [25, 55, 20])
       : [t.scenarios.bear.prob, t.scenarios.base.prob, t.scenarios.bull.prob]
-  const notes = t.analysis_notes,
-    risks = notes.filter((n) => /预警|周期|L2|反过拟合|资本配置摩擦/.test(n))
-  const maxAutoMos = policy.stage1_forensic_rules.max_auto_mos_sanity_pct ?? 35
-  const overfit_warnings: string[] = []
-  if (evidence_tier === 'auto_screen' && mos > maxAutoMos)
-    overfit_warnings.push(
-      `自动初估折价超 ${maxAutoMos}%（MoS ${round(mos)}%），警惕后视镜过拟合、一次性收益或前瞻下修`,
-    )
-  for (const note of notes) {
-    if (/反过拟合|失速|在建工程脉冲|应收增速|存货增速|前瞻一致预期|资本配置摩擦/.test(note))
-      overfit_warnings.push(note)
-  }
-  const zeroGrowthRaw =
-    t.model_type === 'fcff_dcf' ? zeroGrowthEnterprise(t, t.scenarios.base, date) : null
-  const zero_growth_val = zeroGrowthRaw != null && Number.isFinite(zeroGrowthRaw) ? round(zeroGrowthRaw) : null
+  const risks = new Map((t.screen_risks || []).map((r) => [r.code, r.message]))
+  const maxAutoMos = policy.stage1_forensic_rules.max_auto_mos_sanity_pct
+  const extreme = evidence_tier === 'auto_screen' && mos > maxAutoMos
+  if (extreme)
+    risks.set('extreme_discount', '自动初估折价超 ' + maxAutoMos + '%，需复核一次性收益、预测期和股权桥')
+  for (const [i, msg] of (t.strict_failures || []).entries()) risks.set('strict_' + i, msg)
+  if (evidence_tier === 'auto_screen' && (extreme || t.strict_failures?.length) && gate !== 'VETO')
+    gate = 'WATCHLIST'
+  const overfit_warnings = [...new Set(risks.values())]
+  const auto = evidence_tier === 'auto_screen' && t.model_type === 'fcff_dcf' && !t.scenarios.base.report
+  const zeroGrowthRaw = t.model_type === 'fcff_dcf' ? zeroGrowthEnterprise(t, t.scenarios.base, date) : null
+  const zero_growth_val =
+    zeroGrowthRaw != null && Number.isFinite(zeroGrowthRaw) ? round(zeroGrowthRaw) : null
   const zero_growth_mos_pct =
     zero_growth_val != null && zero_growth_val > 0 ? round((1 - price / zero_growth_val) * 100) : null
   const verdict =
     t.ai_wall === 'L3'
       ? '初估否决(L3)'
       : round(mos) >= -5 && round(irr) >= 9
-        ? t.ai_wall === 'L2' || notes.some((n) => n.includes('周期')) || overfit_warnings.length > 0
+        ? t.ai_wall === 'L2' || risks.size > 0
           ? '折价待排雷'
           : '初估值得精算'
         : round(mos) >= -20
@@ -296,7 +366,12 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     evidence_tier,
     ...filingStatus(t),
     external_rating: t.external_rating,
-    flag_count: risks.length,
+    flag_count: risks.size,
+    risk_codes: [...risks.keys()],
+    extreme_discount: extreme,
+    unanchored_oe_val: p.raw != null ? round(p.raw) : null,
+    stress: auto ? sensitivities(t, date, base) : null,
+    holder_irr_pct: auto ? holderReturn(t, price) : null,
     price: round(price),
     bear_val: round(p.bear),
     base_val: round(base),

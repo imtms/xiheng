@@ -87,7 +87,7 @@ export function Ladder({
   ]
   if (!compact && extended)
     columns.push(
-      ['10Y IRR', (r) => pct(r.fixed_mult_irr_pct), (r) => r.fixed_mult_irr_pct],
+      ['固定倍数回报简式', (r) => pct(r.fixed_mult_irr_pct), (r) => r.fixed_mult_irr_pct],
       ['来源', (r) => tierLabels[r.evidence_tier] + (r.preset ? ' · 预置' : '')],
       ['涨跌幅', (r) => (r.historical || r.quote_source === 'scan' ? '—' : pct(r.change_pct))],
       [
@@ -116,7 +116,7 @@ export function Ladder({
         ),
       ],
       [
-        '原始 IRR',
+        '原始折现率',
         (r) => (r.decision.source_bound || '') + pct(r.decision.source_irr),
         (r) => r.decision.source_irr,
       ],
@@ -252,7 +252,7 @@ export function Ladder({
       extra={
         <>
           <button className="toggle" aria-pressed={strict} onClick={() => setStrict(!strict)}>
-            基准隐含 IRR &gt; 10%
+            基准隐含折现率 &gt; 10%
           </button>
           <button aria-pressed={extended} onClick={() => setExtended(!extended)}>
             {extended ? '收起' : '更多指标与筛选'}
@@ -274,7 +274,7 @@ export function Ladder({
               <small>
                 {draft
                   ? '核对证据后，可将「待确认」标的纳入最终列表并开始跟踪。'
-                  : '价格达标需原始和当前估值均过门槛、隐含 IRR 高于 10%，且无待处理风险。'}
+                  : '价格达标需原始和当前估值均过门槛、隐含折现率 高于 10%，且无待处理风险。'}
               </small>
             </div>
             {draft && (
@@ -500,7 +500,7 @@ export function Home({
           {buyZone.length > 0 ? (
             buyZone.slice(0, 5).map((r) => (
               <button key={r.symbol} onClick={() => open(r.symbol)}>
-                <b className="green">{r.symbol}</b> MoS {pct(r.mos_pct)} · IRR {r.irr_bound}
+                <b className="green">{r.symbol}</b> MoS {pct(r.mos_pct)} · 隐含折现率 {r.irr_bound}
                 {pct(r.strict_perp_irr_pct)}
               </button>
             ))
@@ -519,7 +519,7 @@ export function Home({
           <div className="between">
             <h2>模型回报排名 · 仅供比较</h2>
             <div className="segments">
-              {['基准隐含 IRR', '10Y IRR'].map((x, i) => (
+              {['基准隐含折现率', '固定倍数回报简式'].map((x, i) => (
                 <button key={i} aria-pressed={!!i === ten} onClick={() => setTen(!!i)}>
                   {x}
                 </button>

@@ -1,3 +1,4 @@
+import type { StrictCheck } from './scan-checks.js'
 import type { CnYtdEbit } from './financials.js'
 import { policy, type Target } from './model.js'
 import { today, validDay, plusDays, type Signal } from './watch.js'
@@ -25,6 +26,7 @@ type Input = {
   original?: Evaluation
   historical: boolean
   updated: boolean
+  strictChecks?: Record<string, StrictCheck>
   signals: Signal[]
 }
 export function decide({
@@ -36,6 +38,7 @@ export function decide({
   historical,
   updated,
   signals,
+  strictChecks,
 }: Input) {
   const final = t.review_status === 'verified'
   const veto: string[] = [],
@@ -51,7 +54,9 @@ export function decide({
   if (historical) gaps.push('请刷新行情')
   const fs = t.forensic_summary
   const rules = policy.stage1_forensic_rules
-  if ((t.lab?.origin.model_type ?? t.model_type) !== 'insurer_excess_return' && fs) {
+  const financial =
+    (t.lab?.origin.model_type ?? t.model_type) === 'insurer_excess_return' || fs?.financial_entity === 1
+  if (!financial && fs) {
     if (typeof fs.nd_ebitda === 'number' && fs.nd_ebitda > rules.max_net_debt_to_ebitda)
       veto.push('净债 / EBITDA 超过 ' + rules.max_net_debt_to_ebitda + ' 倍')
     if (typeof fs.int_cov === 'number' && fs.int_cov < rules.min_interest_coverage)
@@ -61,6 +66,28 @@ export function decide({
   }
   const period =
     modelPeriod(t) || ((t.lab?.origin ?? t).model_type === 'oe_anchor' ? e?.financialDate || '' : '')
+  const conflicts = new Set<string>()
+  for (const day of new Set([period, current.financial_period])) {
+    const check = strictChecks?.[day]
+    if (!day || !check || check.period !== day) continue
+    for (const msg of check.reasons) conflicts.add('同期严格筛选 ' + day + ' · ' + msg)
+    if (current.evidence_tier === 'auto_screen' && check.financial != null && check.financial !== financial)
+      conflicts.add('同期主营分类与原自动估值冲突，需重新核实模型')
+  }
+  if (current.evidence_tier === 'auto_screen') {
+    if (current.extreme_discount || current.mos_pct > rules.max_auto_mos_sanity_pct)
+      conflicts.add('自动估值折价超过 ' + rules.max_auto_mos_sanity_pct + '%，需独立复核')
+    if (current.financial_period && period && current.financial_period !== period)
+      conflicts.add('财报已变更，自动估值仍基于原期间')
+    for (const msg of t.strict_failures || []) conflicts.add('模型财报核查 · ' + msg)
+    if (
+      !financial &&
+      typeof fs?.cum_fcf_to_ni_pct === 'number' &&
+      fs.cum_fcf_to_ni_pct < rules.min_cum_fcf_to_ni_pct
+    )
+      conflicts.add('模型近五年累计现金转化低于 ' + rules.min_cum_fcf_to_ni_pct + '%')
+  }
+  holds.push(...conflicts)
   const day = today()
   const stale = (value: string) => !validDay(value) || value > day || value < plusDays(day, -185)
   if (stale(period)) (preset ? holds : gaps).push('估值财报期末无效或超过 185 天')
@@ -74,7 +101,7 @@ export function decide({
       ? 'AI 仍有待验证项'
       : ''
   // A frozen P0 on a returned draft can only be checked after reactivation.
-  const ready = !veto.length && !gaps.length
+  const ready = !veto.length && !gaps.length && !conflicts.size
   const p0 = signals.filter((s) => s.priority === 'P0')
   if (final) {
     if (p0.some((s) => s.breached)) veto.unshift('P0 已触发')
@@ -115,7 +142,7 @@ export function decide({
       ? '确认后开启证伪跟踪'
       : actionable
         ? '原始模型和当前模型均达标'
-        : '两套口径均需满足估值门槛且基准隐含 IRR > ' + threshold + '%')
+        : '两套口径均需满足估值门槛且基准隐含折现率 > ' + threshold + '%')
   return {
     label,
     needsAI: !e && !preset,
@@ -127,6 +154,7 @@ export function decide({
     reviewNote,
     gate,
     pricePass,
+    screenConflicts: [...conflicts],
     period,
     source_irr: original?.strict_perp_irr_pct,
     source_bound: original?.irr_bound,

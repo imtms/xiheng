@@ -1,14 +1,51 @@
 import { clamp, round, policy } from './model.js'
 const B = 1e9
 const billions = (n: number | null, d = 2) => (n == null ? null : round(n / B, d))
-const median = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] : null)
+const median = (xs: number[]) => {
+  if (!xs.length) return null
+  const sorted = [...xs].sort((a, b) => a - b)
+  return (sorted[Math.floor((xs.length - 1) / 2)] + sorted[Math.floor(xs.length / 2)]) / 2
+}
 const cagr = (xs: number[]) =>
   xs.length > 1 && xs[0] > 0 && xs.at(-1)! > 0
     ? round(((xs.at(-1)! / xs[0]) ** (1 / (xs.length - 1)) - 1) * 100, 1)
     : null
 
+export type ScreenRisk = { code: string; message: string }
+function riskList() {
+  const messages: string[] = [],
+    risks: ScreenRisk[] = []
+  function add(code: string, message: string) {
+    if (risks.some((r) => r.code === code)) return
+    risks.push({ code, message })
+    messages.push(message)
+  }
+  return { add, messages, risks }
+}
+
 export interface AntiOverfitMetrics {
+  financial_risks?: ScreenRisk[]
   cycle_years?: number
+  data_gaps?: string[]
+  data_notes?: string[]
+  fcf_years?: number
+  sources?: Record<string, { tag: string; end: string; filed: string; years: number; currency: string }>
+  income_period?: string
+  cfo_period?: string
+  filing_date?: string
+  income_tag?: string
+  statement_currency?: string
+  forward_checked_at?: string
+  forward_period?: string
+  payout_years?: number
+  is_financial?: boolean
+  latest_fy_roe_pct?: number | null
+  cyclical_industry?: boolean
+  quick_only?: boolean
+  payout_basis?: string
+  forward_status?: string
+  financial_review?: string
+  classification_sector?: string
   recent_rev_yoy_pct?: number | null
   opm_trend_pp?: number | null
   cum_fcf_to_ni_pct?: number | null
@@ -32,15 +69,22 @@ export function peak(margin: number | null, normal: number | null, revRatio = 1)
   return false
 }
 
-function cycle(margins: number[], revs: number[], revenue: number, margin: number | null, flags: string[]) {
+function cycle(
+  margins: number[],
+  revs: number[],
+  revenue: number,
+  margin: number | null,
+  flags: ReturnType<typeof riskList>,
+) {
   const m = median(margins),
     r = median(revs)
   const ratio = r && revenue ? round(revenue / r) : 1
   const isPeak = peak(margin, m, ratio)
-  const span = margins.length >= 6 ? `${margins.length}年中位数` : '五年中位数'
+  const span = `${margins.length}年中位数`
   if (isPeak)
-    flags.push(
-      `疑似周期高点，TTM EBIT 率 ${margin!.toFixed(1)}% 高于${span} ${m!.toFixed(1)}%` +
+    flags.add(
+      'peak',
+      `利润率偏高，TTM EBIT 率 ${margin!.toFixed(1)}% 高于${span} ${m!.toFixed(1)}%` +
         (ratio >= 2 ? `（营收为${span} ${ratio}x）` : ''),
     )
   return {
@@ -81,70 +125,96 @@ export function instant(facts: Facts, keys: string[], unit = 'USD') {
   return { amount: r?.val ?? 0, date: r?.end || '' }
 }
 
-function instantPair(facts: Facts, keys: string[], unit = 'USD') {
-  const rows = keys
-    .flatMap((key) => filings(facts, key, unit))
-    .filter((x) => !x.start)
-    .sort(newer)
-  const cur = rows[0]
-  if (!cur) return { current: null as number | null, prior: null as number | null, date: '' }
-  const prev = rows.find((x) => {
-    const gap = days(cur.end, x.end)
-    return gap >= 330 && gap <= 400
-  })
-  return { current: cur.val, prior: prev?.val ?? null, date: cur.end }
+const days = (a: string, b: string) => (Date.parse(a) - Date.parse(b)) / 86400000
+const yearApart = (a: string, b: string) => days(a, b) >= 350 && days(a, b) <= 380
+
+function instantPair(facts: Facts, keys: string[], unit: string, at: string, comparison?: string) {
+  for (const key of keys) {
+    const rows = filings(facts, key, unit)
+      .filter((x) => !x.start)
+      .sort(newer)
+    const cur = rows.find((x) => x.end === at)
+    if (!cur) continue
+    const prev = rows.find((x) => yearApart(cur.end, x.end) && (!comparison || x.end === comparison))
+    return { current: cur.val, prior: prev?.val ?? null }
+  }
+  return { current: null, prior: null }
 }
 
-const days = (a: string, b: string) => (Date.parse(a) - Date.parse(b)) / 86400000
-
-// Reconstruct TTM using the latest annual plus current YTD minus the comparable prior YTD.
 export function flow(facts: Facts, ...keys: string[]) {
   return flowUnit(facts, 'USD', ...keys)
 }
 
+// Align by actual fiscal period, including 52/53-week years. Prefer the first alias
+// within a period, but keep history across tag transitions. Never splice a lone
+// quarter or an obsolete FY into a year-to-date bridge.
 export function flowUnit(facts: Facts, unit: string, ...keys: string[]) {
-  let best: { amount: number | null; date: string; annual: Map<string, number> } = {
-    amount: null,
-    date: '',
-    annual: new Map(),
-  }
+  // Convert consolidated profit per FY/YTD component before connecting aliases.
+  const nciTag = keys.includes('NetIncomeLoss')
+    ? 'NetIncomeLossAttributableToNoncontrollingInterest'
+    : 'ProfitLossAttributableToNoncontrollingInterests'
+  const minorities = keys.includes('ProfitLoss') ? filings(facts, nciTag, unit).sort(newer) : []
+  const periods = new Map<string, Fact & { key: string }>()
   for (const key of keys) {
-    const rows = filings(facts, key, unit)
-      .filter((x) => x.start)
-      .map((x) => ({ ...x, days: days(x.end, x.start!) }))
-    const fy = rows
-      .filter((x) => annualForms.has(x.form) && x.days >= 330 && x.days <= 385)
-      .sort(newer)
-      .filter((r, i, all) => i === 0 || r.end !== all[i - 1].end)
-    if (!fy.length) continue
-    let { val: amount, end: date } = fy[0]
-    const q = rows
-      .filter((x) => interimForms.has(x.form) && x.end > date && x.days >= 70 && x.days <= 300)
-      .sort((a, b) => b.end.localeCompare(a.end) || b.days - a.days || newer(a, b))[0]
-    if (q) {
-      const prev = rows
-        .filter(
-          (x) => Math.abs(x.days - q.days) <= 15 && days(q.end, x.end) >= 350 && days(q.end, x.end) <= 380,
-        )
-        .sort((a, b) => b.filed.localeCompare(a.filed))[0]
-      if (prev) {
-        amount += q.val - prev.val
-        date = q.end
-      }
+    for (const x of filings(facts, key, unit)) {
+      if (!x.start) continue
+      const id = x.start + '/' + x.end
+      const old = periods.get(id)
+      if (old && (old.key !== key || x.filed <= old.filed)) continue
+      const minority =
+        key === 'ProfitLoss' && keys.length > 1
+          ? minorities.find((m) => m.start === x.start && m.end === x.end)
+          : undefined
+      periods.set(id, { ...x, val: x.val - (minority?.val ?? 0), key })
     }
-    if (date > best.date)
-      best = {
-        amount,
-        date,
-        annual: new Map(
-          fy
-            .slice(0, 10)
-            .reverse()
-            .map((x) => [x.end.slice(0, 4), x.val]),
-        ),
-      }
   }
-  return best
+  const rows = [...periods.values()].sort(newer)
+  const annualRows = rows
+    .filter((x) => annualForms.has(x.form) && yearApart(x.end, x.start!))
+    .filter((x, i, xs) => i === 0 || x.end !== xs[i - 1].end)
+  const annual = new Map(
+    annualRows
+      .slice(0, 10)
+      .reverse()
+      .map((x) => [x.end, x.val]),
+  )
+  function trailing(cutoff: string) {
+    const fy = annualRows.find((x) => x.end <= cutoff)
+    if (!fy) return null
+    for (const q of rows) {
+      if (q.end > cutoff || q.end <= fy.end || !interimForms.has(q.form)) continue
+      const duration = days(q.end, q.start!)
+      if (duration < 70 || duration > 300 || Math.abs(days(q.start!, fy.end) - 1) > 7) continue
+      const prior = rows.find(
+        (x) =>
+          yearApart(q.end, x.end) &&
+          Math.abs(days(x.start!, fy.start!)) <= 7 &&
+          Math.abs(days(x.end, x.start!) - duration) <= 12,
+      )
+      if (prior)
+        return {
+          amount: fy.val + q.val - prior.val,
+          date: q.end,
+          key: q.key,
+          components: [fy, q, prior],
+          filed: [fy.filed, q.filed, prior.filed].sort().at(-1)!,
+        }
+    }
+    return { amount: fy.val, date: fy.end, key: fy.key, filed: fy.filed, components: [fy] }
+  }
+  const cur = trailing('9999-12-31')
+  const prior = cur && trailing(new Date(Date.parse(cur.date) - 350 * 86400000).toISOString().slice(0, 10))
+  return {
+    amount: cur?.amount ?? null,
+    date: cur?.date || '',
+    key: cur?.key || '',
+    filed: cur?.filed || '',
+    prior: cur && prior && yearApart(cur.date, prior.date) ? prior.amount : null,
+    priorDate: cur && prior && yearApart(cur.date, prior.date) ? prior.date : '',
+    latestEnd: rows[0]?.end || '',
+    components: cur?.components ?? [],
+    annual,
+  }
 }
 
 function sharesAtPrice(
@@ -152,10 +222,10 @@ function sharesAtPrice(
   price: number,
   cap: number | undefined | null,
   limit: number,
-  flags: string[],
+  flags: ReturnType<typeof riskList>,
 ) {
   if (cap && cap > 0 && (!shares || Math.abs((shares * price) / (cap * B) - 1) > limit)) {
-    flags.push(`股本口径差异超过 ${limit * 100}%，按交易所总市值 ${cap}B 校准，核对面值及多类别股本`)
+    flags.add('shares', `股本口径差异超过 ${limit * 100}%，按交易所总市值 ${cap}B 校准，核对面值及多类别股本`)
     return (cap * B) / price
   }
   return shares
@@ -194,10 +264,15 @@ export function usSnapshot(
   cf: CompanyFacts,
   cap?: number | null,
   fxToUsd?: Record<string, number>,
+  meta?: { name?: string; sector?: string },
 ) {
   const ug = cf.facts?.['us-gaap']
   const ifrs = cf.facts?.['ifrs-full']
-  const useIfrs = (!ug || flow(ug, 'NetIncomeLoss').amount == null) && !!ifrs
+  const useIfrs =
+    !!ifrs &&
+    (!ug ||
+      flowUnit(ifrs, detectIfrsCurrency(ifrs), 'ProfitLossAttributableToOwnersOfParent', 'ProfitLoss').date >
+        flow(ug, 'NetIncomeLoss', 'ProfitLoss').date)
   const facts = useIfrs ? ifrs : ug
   if (!facts) return null
 
@@ -205,13 +280,27 @@ export function usSnapshot(
   const fx = useIfrs ? (fxToUsd?.[reportCurrency] ?? fallbackFxToUsd[reportCurrency] ?? 1) : 1
   const scale = (v: number | null) => (v == null ? null : v * fx)
   const scaleAnnual = (m: Map<string, number>) => new Map([...m].map(([k, v]) => [k, v * fx]))
+  const gaps: string[] = []
+  const notes: string[] = []
+  if (useIfrs && reportCurrency !== 'USD' && !fxToUsd?.[reportCurrency] && !fallbackFxToUsd[reportCurrency])
+    gaps.push('原币种汇率缺失')
+  const fin = routing(meta).is_financial
+  let period = ''
   const item = (...keys: string[]) => {
-    const res = instant(facts, keys, reportCurrency)
-    return { amount: res.amount * fx, date: res.date }
+    const match = keys
+      .flatMap((key) => filings(facts, key, reportCurrency))
+      .filter((x) => !x.start && x.end === period)
+      .sort(newer)[0]
+    return { amount: (match?.val ?? 0) * fx, date: match?.end || '' }
   }
   const flowScaled = (...keys: string[]) => {
     const res = flowUnit(facts, reportCurrency, ...keys)
-    return { amount: scale(res.amount), date: res.date, annual: scaleAnnual(res.annual) }
+    return {
+      ...res,
+      amount: period && res.date !== period ? null : scale(res.amount),
+      prior: scale(res.prior),
+      annual: scaleAnnual(res.annual),
+    }
   }
   const amount = (...keys: string[]) => flowScaled(...keys).amount
 
@@ -228,7 +317,7 @@ export function usSnapshot(
     : flowScaled('OperatingIncomeLoss')
   const income = useIfrs
     ? flowScaled('ProfitLossAttributableToOwnersOfParent', 'ProfitLoss')
-    : flowScaled('NetIncomeLoss')
+    : flowScaled('NetIncomeLoss', 'ProfitLoss')
   const operating = useIfrs
     ? flowScaled(
         'CashFlowsFromUsedInOperatingActivities',
@@ -239,11 +328,31 @@ export function usSnapshot(
         'NetCashProvidedByUsedInOperatingActivitiesContinuingOperations',
       )
 
-  const rev = sales.amount,
-    ebit = op.amount,
-    ni = income.amount,
-    cfo = operating.amount
-  if (ni == null) return null
+  const lastBalance = instant(
+    facts,
+    useIfrs
+      ? ['Assets', 'Equity']
+      : [
+          'Assets',
+          'StockholdersEquity',
+          'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest',
+        ],
+    reportCurrency,
+  )
+  period = [lastBalance.date, sales.latestEnd, income.latestEnd, operating.latestEnd, op.latestEnd]
+    .sort()
+    .at(-1)!
+  if (income.amount == null) return null
+  if (income.date !== period) gaps.push('净利润与最新报告期不一致')
+  if (!fin && sales.date !== period) gaps.push('营业收入与最新报告期不一致')
+  if (!fin && operating.date !== period) gaps.push('经营现金流与最新报告期不一致')
+  if (!fin && op.date && op.date !== period) gaps.push('营业利润与最新报告期不一致')
+  const rev = sales.date === period ? sales.amount : null
+  const ebit = op.date === period ? op.amount : null
+  const cfo = operating.date === period ? operating.amount : null
+  const ni = income.date === period ? income.amount : 0
+  const consolidated = income.components.filter((x) => x.key === 'ProfitLoss')
+  if (consolidated.length) notes.push('使用合并利润标签，按相同年度和中期逐段扣除披露的少数股东损益')
 
   const ppeFlow = useIfrs
     ? flowScaled(
@@ -272,6 +381,8 @@ export function usSnapshot(
             annualMap.set(yr, ov > gv * 3 ? gv + ov : Math.max(gv, ov))
           }
           return {
+            key: generic.key + '+' + oilGas.key,
+            filed: [generic.filed, oilGas.filed].sort().at(-1)!,
             amount: oAmt > gAmt * 3 ? gAmt + oAmt : Math.max(gAmt, oAmt),
             date: generic.date > oilGas.date ? generic.date : oilGas.date,
             annual: annualMap,
@@ -289,6 +400,8 @@ export function usSnapshot(
     ? flowScaled('ExpenseFromSharebasedPaymentTransactionsWithEmployees', 'SharebasedPaymentExpense')
     : flowScaled('ShareBasedCompensation', 'AllocatedShareBasedCompensationExpense')
   const sbc = Math.abs(sbcFlow.amount ?? 0)
+  const fiscal = [...income.annual.keys()].slice(-5)
+  const tracksSoftware = fiscal.some((yr) => softFlow.annual.has(yr))
   const da = useIfrs
     ? Math.abs(
         amount(
@@ -324,8 +437,15 @@ export function usSnapshot(
     : item('DebtLongtermAndShorttermCombinedAmount', 'DebtAndCapitalLeaseObligations')
   if (!debt.amount) {
     if (useIfrs) {
-      const lt = item('NoncurrentPortionOfNoncurrentBorrowings', 'NoncurrentFinancialLiabilities', 'LongtermBorrowings')
-      const st = item('CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings', 'ShorttermBorrowings').amount
+      const lt = item(
+        'NoncurrentPortionOfNoncurrentBorrowings',
+        'NoncurrentFinancialLiabilities',
+        'LongtermBorrowings',
+      )
+      const st = item(
+        'CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings',
+        'ShorttermBorrowings',
+      ).amount
       debt = { amount: lt.amount + st, date: lt.date }
     } else {
       const lt = item(
@@ -336,23 +456,56 @@ export function usSnapshot(
         'NotesPayable',
         'LoansPayable',
       )
-      const st = item('LongTermDebtCurrent', 'ShortTermBorrowings', 'DebtCurrent', 'NotesPayableCurrent').amount
+      const st = item(
+        'LongTermDebtCurrent',
+        'ShortTermBorrowings',
+        'DebtCurrent',
+        'NotesPayableCurrent',
+      ).amount
       const cp = item('CommercialPaper').amount
-      debt = { amount: (lt.amount > st * 2 ? lt.amount : lt.amount + st) + (cp <= st ? 0 : cp), date: lt.date }
+      debt = {
+        amount: (lt.amount > st * 2 ? lt.amount : lt.amount + st) + (cp <= st ? 0 : cp),
+        date: lt.date,
+      }
     }
   }
   const lease = useIfrs
     ? item('NoncurrentLeaseLiabilities').amount + item('CurrentLeaseLiabilities').amount
     : item('OperatingLeaseLiabilityNoncurrent').amount + item('OperatingLeaseLiabilityCurrent').amount
-  const eq = useIfrs ? item('EquityAttributableToOwnersOfParent', 'Equity') : item('StockholdersEquity')
+  const parent = item(useIfrs ? 'EquityAttributableToOwnersOfParent' : 'StockholdersEquity')
+  const total = item(
+    useIfrs ? 'Equity' : 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest',
+  )
+  const direct = item(useIfrs ? 'NoncontrollingInterests' : 'MinorityInterest')
+  const redeemable = useIfrs ? 0 : item('RedeemableNoncontrollingInterestEquityCarryingAmount').amount
+  const permanentNci = direct.date
+    ? direct.amount
+    : total.date && parent.date
+      ? total.amount - parent.amount
+      : 0
+  if (!direct.date && !(total.date && parent.date)) notes.push('本期少数权益未单列，不跨期推算')
+  if (permanentNci < 0) notes.push('少数权益为负，未计入股权增值')
+  const nci = Math.max(0, permanentNci) + Math.max(0, redeemable)
+  const grossEquity = parent.date ? parent.amount : total.amount - permanentNci
+  if (!parent.date && !total.date) gaps.push('本期权益缺失')
+  if (consolidated.length) {
+    const minorityRows = filings(
+      facts,
+      useIfrs
+        ? 'ProfitLossAttributableToNoncontrollingInterests'
+        : 'NetIncomeLossAttributableToNoncontrollingInterest',
+      reportCurrency,
+    )
+    if (
+      (nci > 0 || minorityRows.length) &&
+      consolidated.some((x) => !minorityRows.some((m) => m.start === x.start && m.end === x.end))
+    )
+      gaps.push('合并利润存在少数权益，归母金额待核')
+  }
   const pref = useIfrs ? 0 : item('PreferredStockValue', 'PreferredStockValueOutstanding').amount
-  const equity = eq.amount - (pref > 0 && pref < eq.amount * 0.5 ? pref : 0)
+  const equity = grossEquity - (pref > 0 && pref < grossEquity * 0.5 ? pref : 0)
   const goodwill = item('Goodwill').amount
-  const date = [eq.date, cash.date, debt.date, sales.date, income.date].sort().at(-1)!
-  let nci = useIfrs
-    ? item('NoncontrollingInterests').amount
-    : item('MinorityInterest', 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest').amount
-  if (nci > equity * 0.8 && equity > 0) nci = Math.max(0, nci - equity)
+  const date = period
   const tax = useIfrs ? amount('IncomeTaxExpenseContinuingOperations') : amount('IncomeTaxExpenseBenefit')
   const pretax = useIfrs
     ? amount('ProfitLossBeforeTax')
@@ -368,54 +521,70 @@ export function usSnapshot(
     : filings(facts, 'WeightedAverageNumberOfDilutedSharesOutstanding', 'shares')
         .filter((x) => x.start)
         .sort(newer)
-  const flags: string[] = []
+  const flags = riskList()
   if (useIfrs)
-    flags.push(
+    flags.add(
+      'ifrs',
       `20-F IFRS 财报（原报币种 ${reportCurrency}` +
         (reportCurrency !== 'USD' ? `，按 ${round(fx, 4)} 折算 USD` : '') +
         '），核对 ADR 换股比例',
     )
   const rawShares =
-    (diluted.length ? Math.max(0, ...diluted.filter((x) => x.end === diluted[0].end).map((x) => x.val)) : 0) ||
-    instant(cf.facts.dei || {}, ['EntityCommonStockSharesOutstanding'], 'shares').amount
+    (diluted[0]?.end === period
+      ? Math.max(0, ...diluted.filter((x) => x.end === diluted[0].end).map((x) => x.val))
+      : 0) ||
+    (() => {
+      const issued = instant(cf.facts.dei || {}, ['EntityCommonStockSharesOutstanding'], 'shares')
+      return Math.abs(days(issued.date, period)) <= 90 ? issued.amount : 0
+    })()
   const shares = sharesAtPrice(rawShares, price, cap, 0.12, flags)
   if (shares <= 0) return null
   const mcap = price * shares,
     net = debt.amount - liquid,
     broad = net + lease,
-    fcf = cfo == null ? null : cfo - capex - sbc
+    fcf =
+      cfo == null ||
+      ppeFlow.amount == null ||
+      sbcFlow.amount == null ||
+      (tracksSoftware && softFlow.amount == null)
+        ? null
+        : cfo - capex - sbc
   const ebitda = ebit == null ? 0 : ebit + da
   const negativeEquity = equity <= 0
   // Prevent buyback-driven negative book equity from collapsing invested capital and fabricating absurd ROIC.
   const ic = negativeEquity ? debt.amount : equity + debt.amount
-  if (soft > ppe * 0.5) flags.push('软件开发资本化偏高，已并入真实 CapEx')
-  if (rev && sbc / rev > 0.05) flags.push('SBC 占营收 ' + ((sbc / rev) * 100).toFixed(1) + '% (>5%)')
-  if (negativeEquity) flags.push('账面净资产为负，投入资本按总债务口径保守估算，核查回购杠杆')
-  if (ebitda > 0 && broad / ebitda > 2) flags.push('含租赁广义净债 / EBITDA 超过 2 倍')
+  if (!fin && soft > ppe * 0.5) flags.add('software', '软件开发资本化偏高，已并入真实 CapEx')
+  if (rev && sbc / rev > 0.05) flags.add('sbc', 'SBC 占营收 ' + ((sbc / rev) * 100).toFixed(1) + '% (>5%)')
+  if (negativeEquity) flags.add('equity', '账面净资产为负，投入资本按总债务口径保守估算，核查回购杠杆')
+  if (!fin && ebitda > 0 && broad / ebitda > 2) flags.add('leverage', '含租赁广义净债 / EBITDA 超过 2 倍')
   const years = [...sales.annual].filter(([, v]) => v > 0)
   const margins = years.filter(([yr]) => op.annual.has(yr)).map(([yr, v]) => (op.annual.get(yr)! / v) * 100)
   const recentSales5 = [...sales.annual.values()].slice(-5)
   const recentNi5 = [...income.annual.values()].slice(-5)
   const recentCfo5 = [...operating.annual.values()].slice(-5)
 
-  // Anti-overfitting v2: marginal revenue deceleration & OPM slide
-  const lastYrRev = years.at(-1)?.[1] ?? null
-  const prevYrRev = years.at(-2)?.[1] ?? null
-  const isInterimSales = !!(sales.date && years.length && Number(sales.date.slice(0, 4)) > Number(years.at(-1)![0]))
   const recentRevYoy =
-    rev != null && lastYrRev && lastYrRev > 0
-      ? isInterimSales
-        ? round(((rev - lastYrRev) / lastYrRev) * 100, 1)
-        : prevYrRev && prevYrRev > 0
-          ? round(((lastYrRev - prevYrRev) / prevYrRev) * 100, 1)
-          : null
-      : null
+    rev != null && sales.prior != null && sales.prior > 0 ? round((rev / sales.prior - 1) * 100, 1) : null
   const ttmOpm = ebit != null && rev && rev > 0 ? (ebit / rev) * 100 : null
-  const priorFyOpm = isInterimSales ? (margins.at(-1) ?? null) : (margins.at(-2) ?? null)
-  const opmTrendPp = ttmOpm != null && priorFyOpm != null ? round(ttmOpm - priorFyOpm, 1) : null
-
-  // Anti-overfitting v2: 5-year cumulative FCF/NI & multi-year CapEx%
-  const overlapYrs = [...income.annual.keys()].slice(-5).filter((yr) => operating.annual.has(yr))
+  const priorOpm =
+    sales.prior && sales.prior > 0 && op.prior != null && op.priorDate === sales.priorDate
+      ? (op.prior / sales.prior) * 100
+      : null
+  const opmTrendPp = ttmOpm != null && priorOpm != null ? round(ttmOpm - priorOpm, 1) : null
+  const contiguous = fiscal.every((yr, i) => i === 0 || yearApart(yr, fiscal[i - 1]))
+  if (!fin && (!contiguous || !fiscal.length || days(period, fiscal.at(-1)!) > 320))
+    gaps.push('年度净利润窗口不连续')
+  if (!fin && ppeFlow.amount == null) gaps.push('本期资本开支缺失')
+  if (!fin && tracksSoftware && softFlow.amount == null) gaps.push('本期软件资本开支口径中断')
+  if (!fin && sbcFlow.amount == null && sbcFlow.annual.size) gaps.push('本期股权激励口径中断')
+  if (!fin && !sbcFlow.annual.size) gaps.push('未见股权激励标签，需核实是否适用')
+  const overlapYrs = fiscal.filter(
+    (yr) =>
+      operating.annual.has(yr) &&
+      ppeFlow.annual.has(yr) &&
+      sbcFlow.annual.has(yr) &&
+      (!tracksSoftware || softFlow.annual.has(yr)),
+  )
   let cumFcf = 0,
     cumNi = 0
   const capexPcts: number[] = []
@@ -426,12 +595,14 @@ export function usSnapshot(
     cumFcf += cfoY - capY - sbcY
     cumNi += income.annual.get(yr)!
     const revY = sales.annual.get(yr)
-    if (revY && revY > 0 && capY > 0) capexPcts.push((capY / revY) * 100)
+    if (revY && revY > 0) capexPcts.push((capY / revY) * 100)
   }
-  const cumFcfToNi = overlapYrs.length >= 3 && cumNi > 0 ? round((cumFcf / cumNi) * 100, 1) : null
-  const avgCapexPct = capexPcts.length >= 2 ? round(capexPcts.reduce((a, b) => a + b, 0) / capexPcts.length, 2) : null
+  const cumFcfToNi =
+    contiguous && overlapYrs.length === 5 && cumNi > 0 ? round((cumFcf / cumNi) * 100, 1) : null
+  const avgCapexPct =
+    capexPcts.length >= 2 ? round(capexPcts.reduce((a, b) => a + b, 0) / capexPcts.length, 2) : null
 
-  // Anti-overfitting v2: 3-year real shareholder payout (dividends + buybacks - stock issuance) / FCF
+  // Three consecutive fiscal years of reported cash distributions (dividends + buybacks - stock issuance) / FCF
   const divFlow = useIfrs
     ? flowScaled('DividendsPaidClassifiedAsFinancingActivities', 'DividendsPaid')
     : flowScaled('PaymentsOfDividendsCommonStock', 'PaymentsOfDividends')
@@ -441,33 +612,52 @@ export function usSnapshot(
   const issueFlow = useIfrs
     ? flowScaled('ProceedsFromIssuingShares')
     : flowScaled('ProceedsFromIssuanceOfCommonStock')
-  const payYrs = [...operating.annual.keys()].slice(-3)
+  const payYrs = fiscal.slice(-3)
+  const disclosed = [divFlow, buybackFlow, issueFlow].filter((f) => payYrs.some((yr) => f.annual.has(yr)))
   let payTotal = 0,
     payFcf = 0,
-    hasPayData = false
+    payCount = 0
   for (const yr of payYrs) {
     const d = Math.abs(divFlow.annual.get(yr) ?? 0)
     const bb = Math.abs(buybackFlow.annual.get(yr) ?? 0)
     const iss = Math.abs(issueFlow.annual.get(yr) ?? 0)
-    if (d > 0 || bb > 0) hasPayData = true
+    if (overlapYrs.includes(yr) && disclosed.length && disclosed.every((f) => f.annual.has(yr))) payCount++
     payTotal += d + bb - iss
     const capY = Math.abs(ppeFlow.annual.get(yr) ?? 0) + Math.abs(softFlow.annual.get(yr) ?? 0)
     const sbcY = Math.abs(sbcFlow.annual.get(yr) ?? 0)
     payFcf += (operating.annual.get(yr) ?? 0) - capY - sbcY
   }
   const shareholderPayout =
-    hasPayData && payFcf > 0 ? round(clamp((payTotal / payFcf) * 100, 0, 100), 1) : null
+    contiguous && payCount === 3 && payFcf > 0 ? round((payTotal / payFcf) * 100, 1) : null
 
   // Anti-overfitting v2: working-capital & CIP leading indicators
   const arPair = useIfrs
-    ? instantPair(facts, ['TradeAndOtherCurrentReceivables', 'CurrentTradeReceivables'], reportCurrency)
-    : instantPair(facts, ['AccountsReceivableNetCurrent', 'ReceivablesNetCurrent'], reportCurrency)
+    ? instantPair(
+        facts,
+        ['TradeAndOtherCurrentReceivables', 'CurrentTradeReceivables'],
+        reportCurrency,
+        period,
+        sales.priorDate,
+      )
+    : instantPair(
+        facts,
+        ['AccountsReceivableNetCurrent', 'ReceivablesNetCurrent'],
+        reportCurrency,
+        period,
+        sales.priorDate,
+      )
   const invPair = useIfrs
-    ? instantPair(facts, ['Inventories'], reportCurrency)
-    : instantPair(facts, ['InventoryNet', 'InventoryFinishedGoods'], reportCurrency)
+    ? instantPair(facts, ['Inventories'], reportCurrency, period, sales.priorDate)
+    : instantPair(facts, ['InventoryNet', 'InventoryFinishedGoods'], reportCurrency, period, sales.priorDate)
   const cipPair = useIfrs
-    ? instantPair(facts, ['ConstructionInProgress'], reportCurrency)
-    : instantPair(facts, ['ConstructionInProgressGross', 'PropertyPlantAndEquipmentConstructionInProgress'], reportCurrency)
+    ? instantPair(facts, ['ConstructionInProgress'], reportCurrency, period, sales.priorDate)
+    : instantPair(
+        facts,
+        ['ConstructionInProgressGross', 'PropertyPlantAndEquipmentConstructionInProgress'],
+        reportCurrency,
+        period,
+        sales.priorDate,
+      )
   const ppeNet = useIfrs
     ? item('PropertyPlantAndEquipment').amount
     : item('PropertyPlantAndEquipmentNet').amount
@@ -491,23 +681,60 @@ export function usSnapshot(
       : null
   const v2Rules = policy.stage1_forensic_rules
   if (arSpread != null && arSpread > (v2Rules.max_ar_vs_rev_spread_pct ?? 20))
-    flags.push(`应收增速高于营收 ${arSpread}pp，核查渠道放账期或回款恶化`)
+    flags.add('receivables', `应收增速高于营收 ${arSpread}pp，核查渠道放账期或回款恶化`)
   if (invSpread != null && invSpread > (v2Rules.max_inv_vs_rev_spread_pct ?? 15))
-    flags.push(`存货增速高于营收 ${invSpread}pp，核查滞销压货或跌价风险`)
+    flags.add('inventory', `存货增速高于营收 ${invSpread}pp，核查滞销压货或跌价风险`)
   if (
     cipToPpe != null &&
     cipYoy != null &&
     cipToPpe > (v2Rules.max_cip_to_ppe_warn_pct ?? 25) &&
     cipYoy > (v2Rules.max_cip_yoy_warn_pct ?? 50)
   )
-    flags.push(`在建工程脉冲（占固定资产 ${cipToPpe}%、同比 +${cipYoy}%），防范重资产扩产周期陷阱`)
+    flags.add(
+      'construction',
+      `在建工程脉冲（占固定资产 ${cipToPpe}%、同比 +${cipYoy}%），防范重资产扩产周期陷阱`,
+    )
+  const fyRoes = fiscal.flatMap((end) => {
+    const e = filings(
+      facts,
+      useIfrs ? 'EquityAttributableToOwnersOfParent' : 'StockholdersEquity',
+      reportCurrency,
+    )
+      .filter((x) => x.end === end && !x.start)
+      .sort(newer)[0]?.val
+    const prefY = useIfrs
+      ? 0
+      : (filings(facts, 'PreferredStockValue', reportCurrency)
+          .filter((x) => !x.start && x.end === end)
+          .sort(newer)[0]?.val ?? 0)
+    return e && e > prefY ? [{ end, roe: (income.annual.get(end)! / ((e - prefY) * fx)) * 100 }] : []
+  })
+  const sources = Object.fromEntries(
+    Object.entries({
+      sales,
+      op,
+      income,
+      operating,
+      ppeFlow,
+      softFlow,
+      sbcFlow,
+      divFlow,
+      buybackFlow,
+      issueFlow,
+    }).map(([id, f]) => [
+      id,
+      { tag: f.key, end: f.date, filed: f.filed, years: f.annual.size, currency: reportCurrency },
+    ]),
+  )
+  if (fin && (fyRoes.length < 3 || fyRoes.at(-1)?.end !== fiscal.at(-1)))
+    gaps.push('缺少至少三年同日普通股权益与年度盈利')
   return {
     symbol,
     market: 'US' as const,
     currency: 'USD',
     accounting_standard: useIfrs ? ('IFRS' as const) : ('US-GAAP' as const),
     price,
-    report_end: sales.date || income.date || date,
+    report_end: period,
     bs_date: date,
     mkt_cap_b: round(mcap / B),
     ev_b: round((mcap + net) / B),
@@ -516,9 +743,9 @@ export function usSnapshot(
     ni_b: round(ni / B),
     cfo_b: billions(cfo),
     da_b: round(da / B),
-    true_capex_b: round(capex / B),
+    true_capex_b: ppeFlow.amount == null ? null : round(capex / B),
     soft_capex_b: round(soft / B),
-    sbc_b: round(sbc / B),
+    sbc_b: sbcFlow.amount == null ? null : round(sbc / B),
     fcf_ex_sbc_b: billions(fcf),
     cash_b: round(liquid / B, 3),
     debt_b: round(debt.amount / B, 3),
@@ -527,25 +754,45 @@ export function usSnapshot(
     negative_equity: negativeEquity,
     goodwill_b: round(goodwill / B, 3),
     goodwill_to_equity_pct: equity > 0 ? round((goodwill / equity) * 100, 1) : null,
-    nci_b: round(nci / B, 3),
+    nci_b: round(nci / B, 6),
+    redeemable_nci_b: round(redeemable / B, 6),
     diluted_shares_b: round(shares / B, 5),
     net_debt_b: round(net / B),
     broad_net_debt_b: round(broad / B),
-    roic_pct: ebit && ic > 0 ? round(((ebit * 0.79) / ic) * 100, 1) : null,
+    roic_pct: !fin && ebit && ic > 0 ? round(((ebit * 0.79) / ic) * 100, 1) : null,
     rotic_pct:
       ebit && !negativeEquity && ic > goodwill
         ? round(((ebit * 0.79) / Math.max(1, ic - goodwill)) * 100, 1)
         : null,
-    roe_pct: equity > 0 ? round((ni / equity) * 100, 1) : null,
+    roe_pct:
+      fin && fyRoes.length >= 3
+        ? round(median(fyRoes.map((x) => x.roe))!, 1)
+        : equity > 0
+          ? round((ni / equity) * 100, 1)
+          : null,
     rev_cagr_pct: cagr(recentSales5),
     ...cycle(
-      margins,
+      fin ? [] : margins,
       years.map(([, v]) => v),
       rev || 0,
       ttmOpm,
       flags,
     ),
     ...antiOverfit({
+      ...routing(meta),
+      sources,
+      payout_basis: '已披露现金股息及回购减发行，未校正股权激励和注销',
+      latest_fy_roe_pct:
+        fyRoes.length && fyRoes.at(-1)?.end === fiscal.at(-1) ? round(fyRoes.at(-1)!.roe, 1) : null,
+      income_period: income.date,
+      cfo_period: operating.date,
+      income_tag: income.key,
+      statement_currency: reportCurrency,
+      filing_date: [income.filed, sales.filed, operating.filed].sort().at(-1),
+      data_gaps: gaps,
+      data_notes: notes,
+      fcf_years: overlapYrs.length,
+      payout_years: payCount,
       recent_rev_yoy_pct: recentRevYoy,
       opm_trend_pp: opmTrendPp,
       cum_fcf_to_ni_pct: cumFcfToNi,
@@ -556,7 +803,7 @@ export function usSnapshot(
       cip_to_ppe_pct: cipToPpe,
       cip_yoy_pct: cipYoy,
     }),
-    sbc_pct: rev && rev > 0 ? round((sbc / rev) * 100) : 0,
+    sbc_pct: sbcFlow.amount != null && rev && rev > 0 ? round((sbc / rev) * 100) : null,
     capex_pct: rev && rev > 0 ? round((capex / rev) * 100) : 3.5,
     da_pct: rev && rev > 0 ? round((da / rev) * 100) : 3,
     eff_tax_pct: tax && tax > 0 && pretax && pretax > 0 ? round(clamp((tax / pretax) * 100, 12, 30), 1) : 22,
@@ -569,15 +816,48 @@ export function usSnapshot(
     fcf_to_ni_pct: fcf != null && ni > 0 ? round((fcf / ni) * 100, 1) : null,
     pos_ni_years: recentNi5.filter((v) => v > 0).length,
     pos_cfo_years: recentCfo5.filter((v) => v > 0).length,
-    red_flags: flags,
+    red_flags: flags.messages,
+    financial_risks: flags.risks,
   }
 }
 
 export type Statement = Record<string, string | number | null>
 const dateOf = (r: Statement) => String(r.REPORT_DATE || '').slice(0, 10)
-const annual = (rows: Statement[], limit = 8) => rows.filter((r) => dateOf(r).endsWith('12-31')).slice(0, limit)
+const annual = (rows: Statement[], limit = 8) =>
+  rows.filter((r) => dateOf(r).endsWith('12-31')).slice(0, limit)
 const num = (r: Statement, key: string) => Number(r[key]) || 0
-const cnFinancialNameRe = /银行|证券|保险|信托|期货|东方财富|申万宏源|中金公司|中信建投/i
+export const cyclical =
+  /energy|oil|refin|valero|phillips|marathon|eog|chord|mining|\bgold\b|copper|lithium|aluminum|chemical|steel|coal|shipping|airline|memory|micron|materials|homebuild|drilling|exploration|fertilizer|potash|矿|黄金|铜|铝|锂|油|炼化|石化|煤炭|煤业|有色|钢铁|化工|化学|能源|盐湖|稀土|多晶硅|光伏|面板|航运|海运|存储|猪|养殖/i
+
+function routing(meta?: { name?: string; sector?: string }) {
+  const name = meta?.name || '',
+    sector = meta?.sector || ''
+  const fin = isFinancialSector(name, sector)
+  const financial_review = !fin
+    ? undefined
+    : /银行|bank|wells fargo/i.test(name + sector)
+      ? '银行需核实核心一级资本充足率、不良率和拨备覆盖'
+      : /保险|寿|太保|insurance|chubb/i.test(name + sector)
+        ? '保险需核实偿付能力、承保损益和准备金'
+        : '金融机构需核实净资本、资产质量和受托资产净流入'
+  return {
+    is_financial: meta ? fin : undefined,
+    financial_review,
+    classification_sector: meta?.sector,
+    cyclical_industry: !fin && cyclical.test(name + ' ' + sector),
+  }
+}
+const cnFinancialNameRe =
+  /银行|证券|保险|信托|期货|东方财富|申万宏源|中金公司|中信建投|中国平安|中国人寿|中国太保|江苏金租/i
+export function isFinancialSector(name: string, sector: string) {
+  if (/software|data|technology|信息服务|软件/i.test(sector)) return false
+  return (
+    cnFinancialNameRe.test(name + ' ' + sector) ||
+    /\b(financials?|bank|banking|insurance|insurer|capital markets|broker|securities|asset management|consumer finance|credit services|chubb|american express|wells fargo|lpl financial)\b/i.test(
+      sector + ' ' + name,
+    )
+  )
+}
 
 // Consolidated year-to-date EBIT. The scanner's trailing operating profit is a different measure.
 export function cnYtdEbit(symbol: string, row?: Statement) {
@@ -612,11 +892,14 @@ function ttm(rows: Statement[]) {
     year = Number(date.slice(0, 4)) - 1
   const fy = rows.find((r) => dateOf(r) === year + '-12-31'),
     prior = rows.find((r) => dateOf(r) === year + date.slice(4))
-  const useAnnual = date.endsWith('12-31') || !fy
+  const parts = date.endsWith('12-31') ? [recent] : fy && prior ? [fy, recent, prior] : []
+  const has = (key: string) =>
+    !!parts.length && parts.every((r) => r[key] != null && r[key] !== '' && Number.isFinite(Number(r[key])))
   return {
-    date: !useAnnual && !prior ? dateOf(fy) : date,
+    date,
+    has,
     amount: (key: string) =>
-      useAnnual ? num(recent, key) : num(fy, key) + (prior ? num(recent, key) - num(prior, key) : 0),
+      has(key) ? parts.reduce((sum, row, i) => sum + (i === 2 ? -1 : 1) * num(row, key), 0) : 0,
   }
 }
 
@@ -648,13 +931,12 @@ export function cnQuickStage0(
   const roic = roics.length || latest.ROIC != null ? round(median(roics) ?? num(latest, 'ROIC'), 1) : null
   const posNi = history.filter((r) => num(r, 'PARENTNETPROFIT') > 0).length
   const pe = ni > 0 ? round(mcap / ni, 1) : null
-  const isFin = cnFinancialNameRe.test(`${meta?.name || ''} ${meta?.sector || ''}`)
+  const isFin = routing({ ...meta, sector: [meta?.sector, latest.ORG_TYPE].join(' ') }).is_financial
   const fail: string[] = []
-  if (mktCapB < c.min_market_cap_cny_b) fail.push(`市值低于 ${c.min_market_cap_cny_b}B`)
-  if ((roic ?? -1) < c.min_5y_roic_pct && roe < c.min_5y_roe_fin_pct) fail.push('ROIC 与 ROE 均未达标')
+  if ((isFin || (roic ?? -1) < c.min_5y_roic_pct) && roe < c.min_5y_roe_fin_pct)
+    fail.push('ROIC 与 ROE 均未达标')
   if (posNi < c.min_positive_ni_years) fail.push('近五年盈利年数不足')
-  if (!pe || pe < 0) fail.push('TTM 净利润非正')
-  else if (pe > c.max_pe_extreme_cap) fail.push('PE 超过极值上限')
+  // Prune only on the shared five-year quality series. Quote-based PE is checked on the full statements.
   if (!fail.length) return { pass: true, reason: '', snapshot: null }
   return {
     pass: false,
@@ -711,7 +993,8 @@ export function cnQuickStage0(
       int_cov: null,
       fcf_to_ni_pct: null,
       pos_ni_years: posNi,
-      red_flags: ['Stage 0 快速剪枝跳过三表拉取'],
+      red_flags: [] as string[],
+      quick_only: true,
       latest_fy_roe_pct: round(roes[0] ?? roe, 1),
       min_5y_roe_pct: round(roes.length ? Math.min(...roes) : roe, 1),
       bps: round(bps),
@@ -732,17 +1015,15 @@ export function cnSnapshot(
   meta?: { name?: string; sector?: string },
 ) {
   if (!main.length) return null
-  const hasBrokerLines =
-    balance.length > 0 &&
-    (num(balance[0], 'AGENT_TRADE_SECURITY') > 0 ||
-      num(balance[0], 'SETTLE_EXCESS_RESERVE') > 0 ||
-      num(balance[0], 'ACCEPT_DEPOSIT_INTERBANK') > 0)
-  const fin =
-    !balance.length ||
-    !income.length ||
-    !cashFlow.length ||
-    hasBrokerLines ||
-    cnFinancialNameRe.test(`${meta?.name || ''} ${meta?.sector || ''}`)
+  const route = routing({ ...meta, sector: [meta?.sector, main[0].ORG_TYPE].join(' ') })
+  const fin = route.is_financial
+  const gaps: string[] = []
+  if (!fin && (!balance.length || !income.length || !cashFlow.length)) {
+    gaps.push('缺少资产负债表、利润表或现金流量表')
+    if (!balance.length) balance = [{ REPORT_DATE: main[0].REPORT_DATE }]
+    if (!income.length) income = [{ REPORT_DATE: main[0].REPORT_DATE }]
+    if (!cashFlow.length) cashFlow = [{ REPORT_DATE: main[0].REPORT_DATE }]
+  }
   const latest = main[0],
     bs = fin ? latest : balance[0]
   const b = (...keys: string[]) => keys.reduce((sum, k) => sum + num(bs, k), 0)
@@ -750,41 +1031,55 @@ export function cnSnapshot(
     inc = profits.amount
   const ni = inc(fin ? 'PARENTNETPROFIT' : 'PARENT_NETPROFIT'),
     rev = fin ? inc('TOTALOPERATEREVE') : inc('TOTAL_OPERATE_INCOME') || inc('OPERATE_INCOME')
-  const flags: string[] = [],
-    bps = b('BPS'),
-    eps = b('EPSJB')
-  if (!ni || (fin && bps <= 0)) return null
-  const shares = fin
-    ? cap
-      ? (cap * B) / price
-      : eps > 0
-        ? b('PARENTNETPROFIT') / eps
-        : 0
-    : sharesAtPrice(b('SHARE_CAPITAL') || num(latest, 'A_FREE_SHARE'), price, cap, 0.1, flags)
+  const flags = riskList(),
+    bps = num(latest, 'BPS'),
+    eps = num(latest, 'EPSJB')
+  if (!profits.has(fin ? 'PARENTNETPROFIT' : 'PARENT_NETPROFIT')) gaps.push('缺少完整滚动归母利润')
+  if (!fin && (!rev || !profits.has('OPERATE_PROFIT'))) gaps.push('缺少完整滚动营收或营业利润')
+  if (!fin && b('ACCEPT_DEPOSIT_INTERBANK') > 0)
+    flags.add('finance_sub', '合并报表含吸收存款，需剔除财务公司影响并复核分部现金流')
+  if (fin && bps <= 0) gaps.push('金融企业缺少正普通股净资产')
+  const shares =
+    fin || (!balance[0].SHARE_CAPITAL && !latest.A_FREE_SHARE && !cap)
+      ? cap
+        ? (cap * B) / price
+        : eps > 0
+          ? num(latest, 'PARENTNETPROFIT') / eps
+          : 0
+      : sharesAtPrice(b('SHARE_CAPITAL') || num(latest, 'A_FREE_SHARE'), price, cap, 0.1, flags)
   if (shares <= 0) return null
   const mcap = price * shares,
-    history = annual(main, 5),
-    longHistory = annual(main, 8)
+    history = annual(main, 5)
   const series = (key: string) => history.filter((r) => r[key] != null).map((r) => num(r, key))
   const roes = series('ROEJQ'),
     roe = median(roes) ?? num(latest, 'ROEJQ'),
     last = roes[0] ?? roe
   const revHist5 = series('TOTALOPERATEREVE').filter((x) => x > 0)
-  const isInterimCn = !profits.date.endsWith('12-31')
-  const recentRevYoyCn =
-    rev > 0 && revHist5.length > 0
-      ? isInterimCn
-        ? round(((rev - revHist5[0]) / revHist5[0]) * 100, 1)
-        : revHist5.length > 1
-          ? round(((revHist5[0] - revHist5[1]) / revHist5[1]) * 100, 1)
-          : null
-      : null
+  const lastYear = Number(profits.date.slice(0, 4)) - 1
+  const priorDay = lastYear + profits.date.slice(4)
+  const priorRows = (fin ? main : income).filter((r) => dateOf(r) <= priorDay)
+  const prior = priorRows.length && dateOf(priorRows[0]) === priorDay ? ttm(priorRows) : null
+  const priorRev =
+    prior &&
+    (fin
+      ? prior.amount('TOTALOPERATEREVE')
+      : prior.amount('TOTAL_OPERATE_INCOME') || prior.amount('OPERATE_INCOME'))
+  const recentRevYoyCn = rev > 0 && priorRev && priorRev > 0 ? round((rev / priorRev - 1) * 100, 1) : null
   const common = {
+    ...route,
+    data_gaps: gaps,
+    statement_currency: 'CNY',
+    income_period: profits.date,
+    cfo_period: fin ? undefined : dateOf(cashFlow[0]),
+    income_tag: fin ? 'PARENTNETPROFIT' : 'PARENT_NETPROFIT',
+    filing_date: String((fin ? latest : income[0]).NOTICE_DATE || '').slice(0, 10),
     symbol,
     market: 'CN' as const,
     currency: 'CNY',
     price,
-    report_end: profits.date,
+    report_end: fin
+      ? profits.date
+      : [profits.date, dateOf(latest), dateOf(bs), dateOf(cashFlow[0])].sort().at(-1)!,
     bs_date: dateOf(bs),
     mkt_cap_b: round(mcap / B),
     mkt_cap_yi: round(mcap / 1e8, 1),
@@ -795,11 +1090,11 @@ export function cnSnapshot(
     rev_cagr_pct: cagr([...revHist5].reverse()),
     pe: ni > 0 ? round(mcap / ni, 1) : null,
     pos_ni_years: history.filter((r) => num(r, 'PARENTNETPROFIT') > 0).length,
-    red_flags: flags,
+    red_flags: flags.messages,
+    financial_risks: flags.risks,
   }
   if (fin) {
-    flags.push(`金融机构按普通股 BPS ${bps} 元与超额收益模型估值，核查永续债和优先股`)
-    if (last < roe - 1.5) flags.push('ROE 呈下行趋势，核查净息差与利差')
+    if (last < roe - 1.5) flags.add('roe', 'ROE 呈下行趋势，核查净息差与利差')
     return {
       ...common,
       is_financial: true as const,
@@ -813,7 +1108,7 @@ export function cnSnapshot(
       debt_b: 0,
       equity_b: round((bps * shares) / B, 3),
       bps: round(bps),
-      pb: round(price / bps),
+      pb: bps > 0 ? round(price / bps) : 0,
       goodwill_b: 0,
       goodwill_to_equity_pct: 0,
       nci_b: 0,
@@ -851,7 +1146,13 @@ export function cnSnapshot(
     b('INVENTORY') -
     Math.max(b('NOTE_ACCOUNTS_PAYABLE'), b('ACCOUNTS_PAYABLE', 'NOTE_PAYABLE')) -
     b('CONTRACT_LIAB')
-  const cf = ttm(cashFlow).amount,
+  const cashTTM = ttm(cashFlow)
+  if ([cashTTM.date, dateOf(bs), dateOf(latest)].some((d) => d !== profits.date))
+    gaps.push('三表与主指标报告期不一致')
+  if (!cashTTM.has('NETCASH_OPERATE') || !cashTTM.has('CONSTRUCT_LONG_ASSET'))
+    gaps.push('滚动经营现金流或资本开支缺失')
+  if (bs.TOTAL_PARENT_EQUITY == null) gaps.push('缺少归母权益')
+  const cf = cashTTM.amount,
     cfo = cf('NETCASH_OPERATE'),
     capex = Math.abs(cf('CONSTRUCT_LONG_ASSET')),
     interest = Math.abs(inc('FE_INTEREST_EXPENSE'))
@@ -874,12 +1175,8 @@ export function cnSnapshot(
     .filter((x) => x.v > 0)
   const ttmOpmCn = rev > 0 ? (ebit / rev) * 100 : null
   const priorFyOpmCn =
-    hist.length > 0
-      ? isInterimCn
-        ? (hist[0].e / hist[0].v) * 100
-        : hist.length > 1
-          ? (hist[1].e / hist[1].v) * 100
-          : null
+    prior && priorRev && priorRev > 0 && prior.has('OPERATE_PROFIT')
+      ? ((prior.amount('OPERATE_PROFIT') + Math.abs(prior.amount('FE_INTEREST_EXPENSE'))) / priorRev) * 100
       : null
   const opmTrendCn = ttmOpmCn != null && priorFyOpmCn != null ? round(ttmOpmCn - priorFyOpmCn, 1) : null
 
@@ -894,35 +1191,50 @@ export function cnSnapshot(
     cnDivYrs = 0
   for (const h of hist.slice(0, 5)) {
     const cfr = cfAnnual.get(h.yr)
-    if (!cfr) continue
+    const offset = lastYear + Number(profits.date.endsWith('12-31')) - Number(h.yr)
+    if (
+      offset < 0 ||
+      offset >= 5 ||
+      !cfr ||
+      cfr.NETCASH_OPERATE == null ||
+      cfr.CONSTRUCT_LONG_ASSET == null ||
+      !income.some((r) => dateOf(r) === h.yr + '-12-31' && r.PARENT_NETPROFIT != null)
+    )
+      continue
     const cfoY = num(cfr, 'NETCASH_OPERATE')
     const capY = Math.abs(num(cfr, 'CONSTRUCT_LONG_ASSET'))
     const fcfY = cfoY - capY - h.int
     cnCumFcf += fcfY
     cnCumNi += h.ni
     cnOverlap++
-    if (h.v > 0 && capY > 0) cnCapexPcts.push((capY / h.v) * 100)
-    if (cnDivYrs < 3) {
+    if (h.v > 0) cnCapexPcts.push((capY / h.v) * 100)
+    if (offset < 3 && cfr.ASSIGN_DIVIDEND_PORFIT != null) {
       const divPaid = Math.abs(num(cfr, 'ASSIGN_DIVIDEND_PORFIT'))
-      if (divPaid > 0) {
-        cnDivTotal += Math.max(0, divPaid - h.int)
-        cnDivFcf += fcfY
-        cnDivYrs++
-      }
+      cnDivTotal += Math.max(0, divPaid - h.int - Math.abs(num(cfr, 'SUBSIDIARY_PAY_DIVIDEND')))
+      cnDivFcf += fcfY
+      cnDivYrs++
     }
   }
-  const cnCumFcfToNi = cnOverlap >= 3 && cnCumNi > 0 ? round((cnCumFcf / cnCumNi) * 100, 1) : null
+  const cnCumFcfToNi =
+    cnOverlap === 5 && cfAnnual.size === 5 && cnCumNi > 0 ? round((cnCumFcf / cnCumNi) * 100, 1) : null
   const cnAvgCapexPct =
     cnCapexPcts.length >= 2 ? round(cnCapexPcts.reduce((a, x) => a + x, 0) / cnCapexPcts.length, 2) : null
-  const cnPayout = cnDivYrs >= 2 && cnDivFcf > 0 ? round(clamp((cnDivTotal / cnDivFcf) * 100, 0, 100), 1) : null
+  const cnPayout =
+    cnDivYrs === 3 && new Set(hist.slice(0, 3).map((h) => h.yr)).size === 3 && cnDivFcf > 0
+      ? round((cnDivTotal / cnDivFcf) * 100, 1)
+      : null
 
   // Anti-overfitting v2 (CN): YoY receivables / inventory / CIP leading red flags
   const bsDate = dateOf(bs)
   const priorBsDate = bsDate ? `${Number(bsDate.slice(0, 4)) - 1}${bsDate.slice(4)}` : ''
-  const priorBs = priorBsDate ? balance.find((r) => dateOf(r) === priorBsDate) : undefined
-  const arNow = Math.max(b('NOTE_ACCOUNTS_RECE'), b('ACCOUNTS_RECE', 'NOTE_RECE'))
+  const priorBs =
+    priorBsDate && bsDate === profits.date ? balance.find((r) => dateOf(r) === priorBsDate) : undefined
+  const combinedAR = bs.NOTE_ACCOUNTS_RECE != null && priorBs?.NOTE_ACCOUNTS_RECE != null
+  const arNow = combinedAR ? b('NOTE_ACCOUNTS_RECE') : b('ACCOUNTS_RECE', 'NOTE_RECE')
   const arPrev = priorBs
-    ? Math.max(num(priorBs, 'NOTE_ACCOUNTS_RECE'), num(priorBs, 'ACCOUNTS_RECE') + num(priorBs, 'NOTE_RECE'))
+    ? combinedAR
+      ? num(priorBs, 'NOTE_ACCOUNTS_RECE')
+      : num(priorBs, 'ACCOUNTS_RECE') + num(priorBs, 'NOTE_RECE')
     : 0
   const invNow = b('INVENTORY')
   const invPrev = priorBs ? num(priorBs, 'INVENTORY') : 0
@@ -948,24 +1260,29 @@ export function cnSnapshot(
     flags,
   )
   const v2Rules = policy.stage1_forensic_rules
-  if (nwc < 0 && cash > debt && -nwc > (cash - debt) * 0.5) flags.push('负营运资金占款，净现金不可全部认列')
-  if (cd > cash * 0.35) flags.push('存在大额存单或非流动金融资产，穿透附注')
-  if (share >= 5) flags.push('少数股东损益占比 ' + share.toFixed(1) + '%，须按经济口径扣减 NCI')
-  if (deduct && Math.abs((ni - deduct) / ni) > 0.2) flags.push('归母与扣非净利劈叉超过 20%，核查汇兑套保')
+  if (nwc < 0 && cash > debt && -nwc > (cash - debt) * 0.5)
+    flags.add('working_capital', '负营运资金占款，净现金不可全部认列')
+  if (cd > cash * 0.35) flags.add('deposits', '存在大额存单或非流动金融资产，穿透附注')
+  if (share >= 5) flags.add('minority', '少数股东损益占比 ' + share.toFixed(1) + '%，须按经济口径扣减 NCI')
+  if (deduct && Math.abs((ni - deduct) / ni) > 0.2)
+    flags.add('non_recurring', '归母与扣非净利劈叉超过 20%，核查汇兑套保')
   if (gwRatio != null && gwRatio > (v2Rules.max_cn_goodwill_to_equity_pct ?? 35))
-    flags.push(`商誉占净资产 ${gwRatio}% (>35%)，警惕减值风险`)
-  if (ebit > 0 && net / ebit > 2.5) flags.push('净债 / EBIT 偏高')
+    flags.add('goodwill', `商誉占净资产 ${gwRatio}% (>35%)，警惕减值风险`)
+  if (ebit > 0 && net / ebit > 2.5) flags.add('ebit_debt', '净债 / EBIT 偏高')
   if (cnArSpread != null && cnArSpread > (v2Rules.max_ar_vs_rev_spread_pct ?? 20))
-    flags.push(`应收增速高于营收 ${cnArSpread}pp，核查渠道放账期或年底回款`)
+    flags.add('receivables', `应收增速高于营收 ${cnArSpread}pp，核查渠道放账期或年底回款`)
   if (cnInvSpread != null && cnInvSpread > (v2Rules.max_inv_vs_rev_spread_pct ?? 15))
-    flags.push(`存货增速高于营收 ${cnInvSpread}pp，核查渠道压货或跌价风险`)
+    flags.add('inventory', `存货增速高于营收 ${cnInvSpread}pp，核查渠道压货或跌价风险`)
   if (
     cnCipToPpe != null &&
     cnCipYoy != null &&
     cnCipToPpe > (v2Rules.max_cip_to_ppe_warn_pct ?? 25) &&
     cnCipYoy > (v2Rules.max_cip_yoy_warn_pct ?? 50)
   )
-    flags.push(`在建工程脉冲（占固定资产 ${cnCipToPpe}%、同比 +${cnCipYoy}%），防范重资产扩产周期陷阱`)
+    flags.add(
+      'construction',
+      `在建工程脉冲（占固定资产 ${cnCipToPpe}%、同比 +${cnCipYoy}%），防范重资产扩产周期陷阱`,
+    )
   return {
     ...common,
     ev_b: round((mcap + net) / B),
@@ -974,7 +1291,8 @@ export function cnSnapshot(
     true_capex_b: round(capex / B),
     cas_interest_b: round(interest / B),
     cn_ytd_ebit: cnYtdEbit(symbol, income[0]),
-    fcf_ex_sbc_b: round(fcf / B),
+    fcf_ex_sbc_b:
+      cashTTM.has('NETCASH_OPERATE') && cashTTM.has('CONSTRUCT_LONG_ASSET') ? round(fcf / B) : null,
     cash_b: round(cash / B, 3),
     debt_b: round(debt / B, 3),
     equity_b: round(equityRaw / B, 3),
@@ -985,9 +1303,15 @@ export function cnSnapshot(
     nwc_b: round(nwc / B),
     cd_proxy_b: round(cd / B),
     nci_profit_share_pct: round(share, 1),
-    roic_pct: round(median(longHistory.filter((r) => r.ROIC != null).map((r) => num(r, 'ROIC'))) ?? num(latest, 'ROIC'), 1),
+    roic_pct: round(
+      median(history.filter((r) => r.ROIC != null).map((r) => num(r, 'ROIC'))) ?? num(latest, 'ROIC'),
+      1,
+    ),
     ...stats,
     ...antiOverfit({
+      fcf_years: cnOverlap,
+      payout_years: cnDivYrs,
+      payout_basis: '现金分红估计，利息用费用近似，未计净缩股',
       recent_rev_yoy_pct: recentRevYoyCn,
       opm_trend_pp: opmTrendCn,
       cum_fcf_to_ni_pct: cnCumFcfToNi,
@@ -1008,7 +1332,10 @@ export function cnSnapshot(
     fcf_ex_sbc_yield_pct: round((fcf / mcap) * 100),
     nd_ebitda: ebit > 0 ? round(net / (ebit * 1.15)) : null,
     int_cov: interest ? round(ebit / interest, 1) : null,
-    fcf_to_ni_pct: ni > 0 ? round((fcf / ni) * 100, 1) : null,
+    fcf_to_ni_pct:
+      cashTTM.has('NETCASH_OPERATE') && cashTTM.has('CONSTRUCT_LONG_ASSET') && ni > 0
+        ? round((fcf / ni) * 100, 1)
+        : null,
   }
 }
 
@@ -1085,8 +1412,8 @@ export function hkSnapshot(
   const bps = (num(latest, 'BPS') || num(latest, 'BVPS')) * fxToHkd
   const eps = (trailing((r) => metric(r, 'BASIC_EPS', 'EPS_BASIC')) ?? 0) * fxToHkd
   if (!ni) return null
-  const flags: string[] = []
-  if (fxToHkd !== 1) flags.push(`港股财报原币种 ${rawCurr}，按汇率 ${round(fxToHkd, 4)} 折算 HKD`)
+  const flags = riskList()
+  if (fxToHkd !== 1) flags.add('hk_fx', `港股财报原币种 ${rawCurr}，按汇率 ${round(fxToHkd, 4)} 折算 HKD`)
   const shares = sharesAtPrice(
     num(latest, 'ISSUED_COMMON_SHARES') || (eps > 0 ? ni / eps : 0),
     price,
@@ -1114,7 +1441,7 @@ export function hkSnapshot(
       return npm > 0 ? npm / 0.82 : rVal > 0 ? (np / rVal / 0.82) * 100 : 0
     })
     .filter((v) => v > 0)
-  const isFin = cnFinancialNameRe.test(`${meta?.name || ''} ${meta?.sector || ''}`)
+  const isFin = routing(meta).is_financial
   const cfo =
     (trailing((r) => metric(r, 'NETCASH_OPERATE')) ??
       (trailing((r) => metric(r, 'PER_NETCASH_OPERATE')) ?? 0) * shares) * fxToHkd
@@ -1134,18 +1461,30 @@ export function hkSnapshot(
     margin,
     flags,
   )
-  const hkLastRev = revSeries.at(-1) ? revSeries.at(-1)! * fxToHkd : null
-  const hkPrevRev = revSeries.at(-2) ? revSeries.at(-2)! * fxToHkd : null
-  const hkRecentYoy =
-    rev > 0 && hkLastRev && hkLastRev > 0
-      ? interim
-        ? round(((rev - hkLastRev) / hkLastRev) * 100, 1)
-        : hkPrevRev && hkPrevRev > 0
-          ? round(((hkLastRev - hkPrevRev) / hkPrevRev) * 100, 1)
-          : null
+  const previousFY = rows.find((r) => dateOf(r) === lastYear(dateOf(annual)))
+  const previousYtd = prior && ordered.find((r) => dateOf(r) === lastYear(dateOf(prior)))
+  const previousTTM = (read: (r: Statement) => number | null) => {
+    if (!previousFY || latest !== recent) return null
+    if (
+      interim &&
+      (!prior ||
+        !previousYtd ||
+        (prior.START_DATE &&
+          previousYtd.START_DATE &&
+          lastYear(String(prior.START_DATE).slice(0, 10)) !== String(previousYtd.START_DATE).slice(0, 10)))
+    )
+      return null
+    const parts = interim ? [previousFY, prior!, previousYtd!] : [previousFY]
+    if (!parts.every((r) => currency(r) === rawCurr && read(r) != null)) return null
+    return parts.reduce((sum, r, i) => sum + (i === 2 ? -1 : 1) * read(r)!, 0)
+  }
+  const prevRev = previousTTM(sales)
+  const prevOp = previousTTM((r) => metric(r, 'OPERATE_PROFIT'))
+  const hkRecentYoy = prevRev && prevRev > 0 && rev > 0 ? round((rev / fxToHkd / prevRev - 1) * 100, 1) : null
+  const hkOpmTrend =
+    prevRev && prevRev > 0 && prevOp != null && trailingOperating != null && margin != null
+      ? round(margin - (prevOp / prevRev) * 100, 1)
       : null
-  const hkPriorOpm = interim ? (margins[0] ?? null) : (margins[1] ?? null)
-  const hkOpmTrend = margin != null && hkPriorOpm != null ? round(margin - hkPriorOpm, 1) : null
   return {
     symbol,
     market: 'HK' as const,
@@ -1175,11 +1514,15 @@ export function hkSnapshot(
     nwc_b: 0,
     cd_proxy_b: 0,
     nci_profit_share_pct: 0,
-    roic_pct: isFin ? null : roic ?? roe,
+    roic_pct: isFin ? null : (roic ?? roe),
     roe_pct: roe,
     rev_cagr_pct: cagr(revSeries),
     ...stats,
     ...antiOverfit({
+      ...routing(meta),
+      statement_currency: rawCurr,
+      income_period: dateOf(latest),
+      data_gaps: latest !== recent ? ['中期无法配对，暂列最近年报'] : [],
       recent_rev_yoy_pct: hkRecentYoy,
       opm_trend_pp: hkOpmTrend,
     }),
@@ -1193,7 +1536,8 @@ export function hkSnapshot(
     int_cov: null,
     fcf_to_ni_pct: cfo && ni > 0 ? round(((cfo - rev * 0.04) / ni) * 100, 1) : null,
     pos_ni_years: rows.filter((r) => (num(r, 'HOLDER_PROFIT') || num(r, 'PARENT_NETPROFIT')) > 0).length,
-    red_flags: flags,
+    red_flags: flags.messages,
+    financial_risks: flags.risks,
     ...(isFin
       ? {
           is_financial: true as const,
@@ -1222,28 +1566,61 @@ export function screen(s: Snapshot, opts?: { strict?: boolean }) {
   const strict = opts?.strict ?? q.strict_forensic_veto ?? true
   const floor = us ? p.us.min_market_cap_usd_b : p.cn.min_market_cap_cny_b
   const isFin = 'is_financial' in s && !!s.is_financial
-  const fail_reasons: string[] = [],
-    warnings = [...s.red_flags]
-  const pushRule = (msg: string, veto: boolean) => (veto ? fail_reasons : warnings).push(msg)
+  const fail_reasons: string[] = []
+  const checks = riskList()
+  const warnings = checks.messages
+  for (const [i, message] of s.red_flags.entries())
+    checks.add(s.financial_risks?.[i]?.code ?? 'financial_' + i, message)
+  const gaps = [...(s.data_gaps || [])]
+  if (!s.quick_only && !isFin) {
+    if (s.fcf_to_ni_pct == null) gaps.push('TTM 现金转化不可用')
+    if (s.cum_fcf_to_ni_pct == null) gaps.push('连续五年现金转化不可用，完整年度 ' + (s.fcf_years ?? 0))
+    if (s.shareholder_payout_pct == null) checks.add('payout_missing', '连续三年分配资料不足，留存折价处理')
+    else if (s.shareholder_payout_pct < 50)
+      checks.add(
+        'payout',
+        s.shareholder_payout_pct < 0
+          ? '股东净返还为负，核查净发行'
+          : '近三年现金分配率低于 50%，需核查留存效率',
+      )
+    if (s.recent_rev_yoy_pct == null || s.opm_trend_pp == null)
+      checks.add('comparison', '缺少可比同期滚动营收或利润率')
+  }
+  if (isFin && !s.quick_only) {
+    if (s.equity_b <= 0 || s.roe_pct == null) gaps.push('金融普通股权益或 ROE 无效')
+    if (s.financial_review) checks.add('capital', s.financial_review)
+    if (s.latest_fy_roe_pct != null && s.roe_pct != null && s.latest_fy_roe_pct < s.roe_pct - 1.5)
+      checks.add('roe', '最近财年 ROE 低于常态超过 1.5 个百分点')
+  }
+  const pushRule = (code: string, msg: string, veto: boolean) =>
+    veto ? fail_reasons.push(msg) : checks.add(code, msg)
 
-  if (s.mkt_cap_b < floor) fail_reasons.push(`市值低于 ${floor}B`)
-  if ((s.roic_pct ?? -1) < c.min_5y_roic_pct && (s.roe_pct ?? -1) < c.min_5y_roe_fin_pct)
+  for (const msg of new Set(gaps)) pushRule('gap_' + checks.risks.length, '资料待核 · ' + msg, strict)
+  if (!s.quick_only && s.mkt_cap_b < floor) fail_reasons.push(`市值低于 ${floor}B`)
+  if ((isFin || (s.roic_pct ?? -1) < c.min_5y_roic_pct) && (s.roe_pct ?? -1) < c.min_5y_roe_fin_pct)
     fail_reasons.push('ROIC 与 ROE 均未达标')
   if (s.pos_ni_years < c.min_positive_ni_years) fail_reasons.push('近五年盈利年数不足')
-  if (!s.pe || s.pe < 0) fail_reasons.push('TTM 净利润非正')
-  else if (s.pe > c.max_pe_extreme_cap) fail_reasons.push('PE 超过极值上限')
-  if (((us && 'broad_nd_ebitda' in s ? s.broad_nd_ebitda : s.nd_ebitda) ?? 0) > q.max_net_debt_to_ebitda)
+  if (!s.quick_only && (!s.pe || s.pe < 0)) fail_reasons.push('TTM 净利润非正')
+  else if (!s.quick_only && s.pe && s.pe > c.max_pe_extreme_cap) fail_reasons.push('PE 超过极值上限')
+  if (
+    !isFin &&
+    ((us && 'broad_nd_ebitda' in s ? s.broad_nd_ebitda : s.nd_ebitda) ?? 0) > q.max_net_debt_to_ebitda
+  )
     fail_reasons.push('净债 / EBITDA 偏高')
 
   if (!isFin && s.fcf_to_ni_pct != null && s.fcf_to_ni_pct < q.min_5y_fcf_to_ni_pct)
-    pushRule(`真实 FCF / 净利偏低 (${s.fcf_to_ni_pct}% < ${q.min_5y_fcf_to_ni_pct}%)`, strict)
+    pushRule('cash', `真实 FCF / 净利偏低 (${s.fcf_to_ni_pct}% < ${q.min_5y_fcf_to_ni_pct}%)`, strict)
   const minCumFcf = q.min_cum_fcf_to_ni_pct ?? 75
   if (!isFin && s.cum_fcf_to_ni_pct != null && s.cum_fcf_to_ni_pct < minCumFcf)
-    pushRule(`近五年累计 FCF / 净利偏低 (${s.cum_fcf_to_ni_pct}% < ${minCumFcf}%)，防范重资产/单年粉饰`, strict)
+    pushRule(
+      'cum_cash',
+      `近五年累计 FCF / 净利偏低 (${s.cum_fcf_to_ni_pct}% < ${minCumFcf}%)，防范重资产/单年粉饰`,
+      strict,
+    )
   if (!isFin && s.int_cov != null && s.int_cov < q.min_interest_coverage)
-    pushRule(`利息覆盖倍数偏低 (${s.int_cov}x < ${q.min_interest_coverage}x)`, strict)
-  if (us && 'sbc_pct' in s && s.sbc_pct > (q.max_sbc_to_rev_veto_pct ?? 8))
-    pushRule(`SBC 占营收过高 (${s.sbc_pct}% > ${q.max_sbc_to_rev_veto_pct ?? 8}%)`, strict)
+    pushRule('interest', `利息覆盖倍数偏低 (${s.int_cov}x < ${q.min_interest_coverage}x)`, strict)
+  if (us && 'sbc_pct' in s && s.sbc_pct != null && s.sbc_pct > (q.max_sbc_to_rev_veto_pct ?? 8))
+    pushRule('sbc', `SBC 占营收过高 (${s.sbc_pct}% > ${q.max_sbc_to_rev_veto_pct ?? 8}%)`, strict)
   if (
     !us &&
     !isFin &&
@@ -1251,11 +1628,14 @@ export function screen(s: Snapshot, opts?: { strict?: boolean }) {
     s.goodwill_to_equity_pct > (q.max_cn_goodwill_to_equity_pct ?? 35)
   )
     pushRule(
+      'goodwill',
       `商誉占净资产过高 (${s.goodwill_to_equity_pct}% > ${q.max_cn_goodwill_to_equity_pct ?? 35}%)`,
       strict,
     )
-  if (s.is_peak_cycle && (q.veto_peak_cycle ?? true))
-    pushRule('疑似周期高点，禁止外推峰值盈利', strict)
+  if (!isFin && s.is_peak_cycle && (q.veto_peak_cycle ?? true)) {
+    if (s.cyclical_industry !== false) pushRule('peak', '疑似周期高点，禁止外推峰值盈利', strict)
+    else checks.add('structure', '利润率显著高于历史，需验证结构性改善是否可持续')
+  }
 
   // Anti-overfitting v2: marginal deceleration & forward deterioration warnings
   const decel =
@@ -1264,25 +1644,39 @@ export function screen(s: Snapshot, opts?: { strict?: boolean }) {
     s.rev_cagr_pct >= 8 &&
     s.recent_rev_yoy_pct < s.rev_cagr_pct * 0.4
   if (decel)
-    warnings.push(
-      `营收显著失速（近期 YoY ${s.recent_rev_yoy_pct}% 远低于历史 CAGR ${s.rev_cagr_pct}%），防范后视镜过拟合`,
+    checks.add(
+      'deceleration',
+      `营收显著失速（TTM 同比 ${s.recent_rev_yoy_pct}% 远低于历史 CAGR ${s.rev_cagr_pct}%），防范后视镜过拟合`,
     )
   const marginSlide = s.opm_trend_pp != null && s.opm_trend_pp <= -2.5
-  if (marginSlide) warnings.push(`盈利能力边际下滑（EBIT 率同比 ${s.opm_trend_pp}pp），按减速惯性保守估值`)
+  if (marginSlide)
+    checks.add('margin', `盈利能力边际下滑（EBIT 率同比 ${s.opm_trend_pp}pp），核查经营下行情景`)
   const fwdDrop = s.forward_eps_vs_ttm_pct != null && s.forward_eps_vs_ttm_pct <= -15
   if (fwdDrop)
-    warnings.push(`前瞻一致预期盈利下修（Forward EPS 较 TTM ${s.forward_eps_vs_ttm_pct}%），警惕盈利见顶`)
+    checks.add(
+      'eps',
+      `前瞻 EPS 低于过去盈利（相对 TTM ${s.forward_eps_vs_ttm_pct}%），需核对预测期、税率与股数`,
+    )
 
-  const payoutBonus =
-    s.shareholder_payout_pct != null && s.shareholder_payout_pct >= 60 ? 3 : 0
+  if (us && s.forward_checked_at && s.forward_eps_vs_ttm_pct == null)
+    checks.add('eps_missing', '前瞻 EPS 无法核验')
+  const payoutBonus = s.shareholder_payout_pct != null && s.shareholder_payout_pct >= 60 ? 3 : 0
   const score =
     Math.min(s.roic_pct ?? s.roe_pct ?? 0, 32) * 0.45 +
-    clamp(s.fcf_ex_sbc_yield_pct || 0, -5, 9) * 3 +
+    (isFin ? 0 : clamp(s.fcf_to_ni_pct ?? 0, 0, 100) * 0.05) +
     payoutBonus -
     warnings.length * 3.5 -
-    (s.is_peak_cycle ? 18 : 0) -
+    (!isFin && s.is_peak_cycle ? 18 : 0) -
     (decel ? 6 : 0) -
     (marginSlide ? 5 : 0) -
     (fwdDrop ? 10 : 0)
-  return { ...s, passed: !fail_reasons.length, fail_reasons, warnings, triage_score: round(score, 1) }
+  return {
+    ...s,
+    data_gaps: [...new Set(gaps)],
+    screen_risks: checks.risks,
+    passed: !fail_reasons.length,
+    fail_reasons,
+    warnings,
+    triage_score: round(score, 1),
+  }
 }
