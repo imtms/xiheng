@@ -635,6 +635,9 @@ export async function scan(
   const iter = queue.values()
   async function processNext() {
     for (const item of iter) {
+      // Cached statements otherwise form a chain of synchronous JSON parses and
+      // microtasks that can block health, progress and workbench HTTP requests.
+      await Bun.sleep(1)
       try {
         const q = quotes[item.quote_code]
         if (!q) {
@@ -660,7 +663,7 @@ export async function scan(
           meta: { name: item.name || q.name, sector: item.sector },
         })
         if (snap) {
-          const screened = screen(snap, { strict })
+          const screened = screen(snap, { strict, asOf: generated_at.slice(0, 10) })
           const name = item.name || q.name || item.symbol
           const row: ScanRow = {
             ...screened,

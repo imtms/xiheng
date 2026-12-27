@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'bun:test'
 import { calibrate } from '../src/screener/calibration.js'
-import { fallbackMacro, symbolKey, ticker } from '../src/screener/model.js'
+import { policy, fallbackMacro, symbolKey, ticker } from '../src/screener/model.js'
 import { evaluate } from '../src/screener/valuation.js'
 import { audit, initial, monitor, newerReport, presets, valuationDate } from '../src/screener/portfolio.js'
 import { today, entriesFor } from '../src/screener/watch.js'
@@ -523,7 +523,7 @@ test('P2 & P3: Reverse-DCF implied 10Y growth, OE anchor consistency, Morningsta
   const extra = {
     scan: {
       generated_at: '2026-12-26 12:00:00',
-      version: '3.0',
+      version: policy.version,
       strict: true,
       passed: [
         {
@@ -980,4 +980,47 @@ test('HK non-December financial year compares two rolling periods and never subs
   assert.equal(hkSnapshot('0700.HK', 100, rows, fallbackMacro, 200)!.recent_rev_yoy_pct, 22.2)
   assert.equal(hkSnapshot('0700.HK', 100, rows.slice(0, -1), fallbackMacro, 200)!.recent_rev_yoy_pct, null)
   assert.equal(validCnCache([rows, rows, rows, rows]), false)
+})
+
+test('foreign SEC filings use statement currency for US GAAP and accept Canadian 40-F', () => {
+  const values = Array(5).fill(1e9)
+  const eur = usSnapshot(
+    'XYZ',
+    15,
+    {
+      facts: {
+        'us-gaap': {
+          NetIncomeLoss: fySeries(values, 'EUR', '20-F'),
+          StockholdersEquity: balFact(5e9, 'EUR', '20-F'),
+          Revenues: fySeries(
+            values.map((n) => n * 8),
+            'EUR',
+            '20-F',
+          ),
+        },
+      },
+    },
+    25,
+    { EUR: 1.1 },
+  )!
+  assert.ok(screen(eur, { asOf: '2026-12-28' }).data_gaps.some(msg => msg.includes('185')))
+  assert.equal(eur.statement_currency, 'EUR')
+  assert.equal(eur.ni_b, 1.1)
+  assert.equal(eur.rev_b, 8.8)
+  assert.equal(eur.equity_b, 5.5)
+  const cad = usSnapshot(
+    'XYZ',
+    15,
+    {
+      facts: {
+        'ifrs-full': {
+          ProfitLossAttributableToOwnersOfParent: fySeries(values, 'USD', '40-F'),
+          EquityAttributableToOwnersOfParent: balFact(5e9, 'USD', '40-F'),
+        },
+      },
+    },
+    25,
+  )!
+  assert.equal(cad.ni_b, 1)
+  assert.equal(cad.report_end, '2025-12-31')
 })

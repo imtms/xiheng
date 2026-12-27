@@ -108,9 +108,9 @@ interface Fact {
 }
 type Facts = Record<string, { units: Record<string, Fact[]> }>
 export type CompanyFacts = { facts: { 'us-gaap'?: Facts; 'ifrs-full'?: Facts; dei?: Facts } }
-const secForms = new Set(['10-K', '10-Q', '20-F', '6-K'])
-const annualForms = new Set(['10-K', '20-F'])
-const interimForms = new Set(['10-Q', '6-K'])
+const annualForms = new Set(['10-K', '20-F', '40-F', '10-K/A', '20-F/A', '40-F/A'])
+const interimForms = new Set(['10-Q', '6-K', '10-Q/A', '6-K/A'])
+const secForms = new Set([...annualForms, ...interimForms])
 
 const filings = (facts: Facts, key: string, unit = 'USD') =>
   (facts[key]?.units?.[unit] || []).filter((x) => secForms.has(x.form) && x.end && Number.isFinite(x.val))
@@ -249,13 +249,28 @@ const fallbackFxToUsd: Record<string, number> = {
   INR: 0.0118,
 }
 
-function detectIfrsCurrency(ifrs: Facts) {
-  for (const key of ['Revenue', 'ProfitLoss', 'ProfitLossAttributableToOwnersOfParent', 'Assets', 'Equity']) {
-    const units = Object.keys(ifrs[key]?.units || {}).filter((u) => /^[A-Z]{3}$/.test(u))
-    if (units.includes('USD')) return 'USD'
-    if (units.length) return units[0]
+// Financial statement currency is independent of the exchange and accounting standard.
+function statementCurrency(facts: Facts) {
+  const latest = new Map<string, string>()
+  for (const key of [
+    'NetIncomeLoss',
+    'ProfitLossAttributableToOwnersOfParent',
+    'ProfitLoss',
+    'Revenues',
+    'Revenue',
+    'Assets',
+  ]) {
+    for (const unit of Object.keys(facts[key]?.units || {})) {
+      if (!/^[A-Z]{3}$/.test(unit)) continue
+      for (const x of filings(facts, key, unit)) if (x.end > (latest.get(unit) || '')) latest.set(unit, x.end)
+    }
+    if (latest.size && key !== 'NetIncomeLoss' && key !== 'ProfitLossAttributableToOwnersOfParent') break
   }
-  return 'USD'
+  return (
+    [...latest.keys()].sort(
+      (a, b) => latest.get(b)!.localeCompare(latest.get(a)!) || Number(b === 'USD') - Number(a === 'USD'),
+    )[0] ?? 'USD'
+  )
 }
 
 export function usSnapshot(
@@ -271,19 +286,19 @@ export function usSnapshot(
   const useIfrs =
     !!ifrs &&
     (!ug ||
-      flowUnit(ifrs, detectIfrsCurrency(ifrs), 'ProfitLossAttributableToOwnersOfParent', 'ProfitLoss').date >
-        flow(ug, 'NetIncomeLoss', 'ProfitLoss').date)
+      flowUnit(ifrs, statementCurrency(ifrs), 'ProfitLossAttributableToOwnersOfParent', 'ProfitLoss').date >
+        flowUnit(ug, statementCurrency(ug), 'NetIncomeLoss', 'ProfitLoss').date)
   const facts = useIfrs ? ifrs : ug
   if (!facts) return null
 
-  const reportCurrency = useIfrs ? detectIfrsCurrency(facts) : 'USD'
-  const fx = useIfrs ? (fxToUsd?.[reportCurrency] ?? fallbackFxToUsd[reportCurrency] ?? 1) : 1
+  const reportCurrency = statementCurrency(facts)
+  const fx = reportCurrency === 'USD' ? 1 : (fxToUsd?.[reportCurrency] ?? fallbackFxToUsd[reportCurrency])
+  if (!(fx > 0 && Number.isFinite(fx))) return null
   const scale = (v: number | null) => (v == null ? null : v * fx)
   const scaleAnnual = (m: Map<string, number>) => new Map([...m].map(([k, v]) => [k, v * fx]))
   const gaps: string[] = []
   const notes: string[] = []
-  if (useIfrs && reportCurrency !== 'USD' && !fxToUsd?.[reportCurrency] && !fallbackFxToUsd[reportCurrency])
-    gaps.push('原币种汇率缺失')
+  if (reportCurrency !== 'USD' && !fxToUsd?.[reportCurrency]) notes.push('使用静态参考汇率，需复核估值日汇率')
   const fin = routing(meta).is_financial
   let period = ''
   const item = (...keys: string[]) => {
@@ -522,10 +537,11 @@ export function usSnapshot(
         .filter((x) => x.start)
         .sort(newer)
   const flags = riskList()
-  if (useIfrs)
+  if (useIfrs || reportCurrency !== 'USD')
     flags.add(
-      'ifrs',
-      `20-F IFRS 财报（原报币种 ${reportCurrency}` +
+      'foreign_statement',
+      (useIfrs ? 'IFRS' : 'US GAAP') +
+        ` 财报（原报币种 ${reportCurrency}` +
         (reportCurrency !== 'USD' ? `，按 ${round(fx, 4)} 折算 USD` : '') +
         '），核对 ADR 换股比例',
     )
@@ -597,6 +613,7 @@ export function usSnapshot(
     const revY = sales.annual.get(yr)
     if (revY && revY > 0) capexPcts.push((capY / revY) * 100)
   }
+  if (!fin && overlapYrs.length === 5 && cumNi <= 0) gaps.push('近五年净利润合计非正，累计转化率无意义')
   const cumFcfToNi =
     contiguous && overlapYrs.length === 5 && cumNi > 0 ? round((cumFcf / cumNi) * 100, 1) : null
   const avgCapexPct =
@@ -1215,6 +1232,7 @@ export function cnSnapshot(
       cnDivYrs++
     }
   }
+  if (cnOverlap === 5 && cnCumNi <= 0) gaps.push('近五年净利润合计非正，累计转化率无意义')
   const cnCumFcfToNi =
     cnOverlap === 5 && cfAnnual.size === 5 && cnCumNi > 0 ? round((cnCumFcf / cnCumNi) * 100, 1) : null
   const cnAvgCapexPct =
@@ -1558,7 +1576,7 @@ export type Snapshot = NonNullable<
 > &
   AntiOverfitMetrics
 
-export function screen(s: Snapshot, opts?: { strict?: boolean }) {
+export function screen(s: Snapshot, opts?: { strict?: boolean; asOf?: string }) {
   const us = s.market === 'US',
     p = policy.stage0_quality_screen,
     q = policy.stage1_forensic_rules,
@@ -1572,6 +1590,10 @@ export function screen(s: Snapshot, opts?: { strict?: boolean }) {
   for (const [i, message] of s.red_flags.entries())
     checks.add(s.financial_risks?.[i]?.code ?? 'financial_' + i, message)
   const gaps = [...(s.data_gaps || [])]
+  if (opts?.asOf && !s.quick_only) {
+    const age = days(opts.asOf, s.report_end)
+    if (!Number.isFinite(age) || age < 0 || age > 185) gaps.push('财报期末无效或超过 185 天')
+  }
   if (!s.quick_only && !isFin) {
     if (s.fcf_to_ni_pct == null) gaps.push('TTM 现金转化不可用')
     if (s.cum_fcf_to_ni_pct == null) gaps.push('连续五年现金转化不可用，完整年度 ' + (s.fcf_years ?? 0))

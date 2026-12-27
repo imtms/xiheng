@@ -1,5 +1,5 @@
 {
-  "version": "3.0",
+  "version": "3.0.1",
   "universe": {
     "cn_indices": [
       { "code": "000510", "name": "中证A500" },
