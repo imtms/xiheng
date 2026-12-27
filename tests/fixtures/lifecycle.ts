@@ -145,3 +145,107 @@ const deletion = deleteTargets(['NEWONE', '00700.HK'], current.version)
 await assert.rejects(pushPendingAnalyses())
 assert.equal((await deletion).count, 2)
 assert.deepEqual(await listPendingDeletions(), [])
+
+// Simulate the same interim filing on the first batch, a repeated check and a provider rollback.
+const { refreshStaleFinancials, refreshFinancials } = await import('../../src/screener/service.js')
+const oldNow = Date.now
+Date.now = () => Date.parse('2026-12-27T08:00:00Z')
+const state = load()
+const hk = {
+  ...t,
+  ...ticker('02020.HK'),
+  currency: 'HKD',
+  review_status: 'draft' as const,
+  analyst_memo: 'keep',
+  bridge: { ...t.bridge, bs_date: '2026-06-30' },
+  forensic_summary: { report_end: '2025-12-31' },
+}
+state.custom.push(hk)
+state.quotes = { [hk.quote_code]: { price: 87, change_pct: 0 } }
+commit(state, state.revision)
+const filing = (REPORT_DATE: string, DATE_TYPE_CODE: string, profit: number) => ({
+  REPORT_DATE,
+  DATE_TYPE_CODE,
+  CURRENCY: 'HKD',
+  HOLDER_PROFIT: profit * 1e9,
+  OPERATE_PROFIT: null as number | null,
+  OPERATE_INCOME: profit * 6e9,
+  BASIC_EPS: profit / 3,
+  BPS: 17,
+})
+const annual = filing('2025-12-31', '001', 13)
+let rows = [filing('2026-06-30', '002', 9), annual, filing('2025-06-30', '002', 7)]
+let calls = 0
+globalThis.fetch = (async (url: string) => {
+  assert.match(url, /RPT_HKF10_FN_MAININDICATOR/)
+  calls++
+  return Response.json({ result: { data: rows } })
+}) as typeof fetch
+const first = await refreshStaleFinancials()
+assert.deepEqual(first.refreshed, [hk.symbol])
+assert.equal(first.monitor.draft_ranked[0].staleness_days, 180)
+assert.equal(first.monitor.draft_ranked[0].checked_today, true)
+assert.equal(
+  first.monitor.observations.some((x) => x.symbol === hk.symbol),
+  false,
+)
+const checked = load().custom.find((x) => x.symbol === hk.symbol)!
+assert.equal(checked.forensic_summary?.report_end, '2026-06-30')
+assert.equal(checked.forensic_summary?.ni_b, 15)
+assert.equal(checked.analyst_memo, 'keep')
+assert.deepEqual(checked.bridge, hk.bridge)
+assert.deepEqual(checked.scenarios, hk.scenarios)
+assert.deepEqual((await refreshStaleFinancials()).details, [])
+assert.equal(calls, 1)
+assert.equal((await refreshFinancials(hk.symbol)).financialUpdate?.advanced, false)
+Date.now = () => Date.parse('2026-12-28T08:00:00Z')
+const repeat = await refreshStaleFinancials()
+assert.deepEqual(repeat.unchanged, [hk.symbol])
+assert.equal(repeat.refreshed.length, 0)
+const beforeFailure = load()
+rows = [annual]
+await assert.rejects(refreshFinancials(hk.symbol), /已保留/)
+rows = []
+await assert.rejects(refreshFinancials(hk.symbol), /未获取/)
+assert.deepEqual(load(), beforeFailure)
+// The proxy for screening must never resolve a P0. Only the reported period may do that.
+const active = load()
+const tracked = active.custom.find((x) => x.symbol === hk.symbol)!
+tracked.review_status = 'verified'
+active.watches ??= {}
+active.watches[hk.symbol] = {
+  ideas: [],
+  entries: [
+    {
+      id: 'hk-opm',
+      paused: false,
+      history: [],
+      rule: {
+        name: '营业利润率',
+        kind: 'number',
+        priority: 'P0',
+        unit: '%',
+        threshold: 22,
+        op: 'lt',
+        days: 30,
+        auto_metric: 'opm_pct',
+        action: '检查',
+        thesis: '复核',
+      },
+    },
+  ],
+}
+const evidence = new Map([[hk.symbol, { version: '2026-12-27', missing: [], negative: [], uncertain: [] }]])
+commit(active, active.revision, { evidence }, { symbols: [hk.symbol], status: 'verified' })
+rows = [filing('2026-06-30', '002', 9), annual, filing('2025-06-30', '002', 7)]
+const checkOp = async () =>
+  (await refreshFinancials(hk.symbol)).observations.find((s) => s.sentinel_id === 'hk-opm')!
+assert.equal((await checkOp()).status, '待核实')
+rows[0].OPERATE_PROFIT = 13.5e9
+const reported = await checkOp()
+assert.equal(reported.status, '未触发')
+assert.equal(reported.current, 25)
+assert.equal(reported.asOf, '2026-06-30')
+rows[0].OPERATE_PROFIT = 10.8e9
+assert.equal((await checkOp()).status, '已触发')
+Date.now = oldNow

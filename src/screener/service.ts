@@ -50,7 +50,7 @@ import { buildTarget } from './analysis.js'
 import { reportCatalog, context, reportFor, fromReport } from './reports.js'
 import { applyPlan } from './lab.js'
 import { values, type Changes } from './calibration.js'
-import { evaluate } from './valuation.js'
+import { evaluate, filingStatus, modelPeriod } from './valuation.js'
 
 export class Conflict extends Error {}
 export function load() {
@@ -196,12 +196,7 @@ export async function sources(raw: string, state = load()) {
       ? {
           ...evaluate(target, quote.price, state.macro, valuationDate(target, quote, state.generated_at)),
           priceDate: quote.as_of || (!quote.historical ? state.generated_at : undefined),
-          financialDate:
-            target.model_type === 'fcff_dcf'
-              ? target.bridge.bs_date
-              : target.model_type === 'insurer_excess_return'
-                ? target.bs_date
-                : target.forensic_summary?.report_end,
+          financialDate: modelPeriod(target),
           assumptions: values(target),
           via: quote.via,
           scanAt: target.scan_at,
@@ -792,25 +787,34 @@ export async function syncAllReports(
 // Batch-refresh stale public financial snapshots & auto_metric sentinels (> maxDays old).
 export async function refreshStaleFinancials(maxDays = 120) {
   const report = await monitorWithContext()
-  const staleSymbols = [...report.ranked, ...report.draft_ranked]
-    .filter((r) => r.staleness_days != null && r.staleness_days > maxDays)
-    .map((r) => r.symbol)
-  const refreshed: string[] = []
-  const failed: string[] = []
-  let latestMonitor = report
-  for (const sym of staleSymbols) {
+  const stale = [...report.ranked, ...report.draft_ranked].filter(
+    (r) => r.staleness_days != null && r.staleness_days > maxDays && !r.checked_today,
+  )
+  const refreshed: string[] = [],
+    unchanged: string[] = [],
+    failed: string[] = []
+  const details: string[] = []
+  for (const row of stale) {
     try {
-      latestMonitor = await refreshFinancials(sym)
-      refreshed.push(sym)
-    } catch {
-      failed.push(sym)
+      const result = await refreshFinancials(row.symbol)
+      if (!result.financialUpdate) throw Error('未完成财报检查')
+      const { advanced, message } = result.financialUpdate
+      if (advanced) refreshed.push(row.symbol)
+      else unchanged.push(row.symbol)
+      details.push(message)
+    } catch (error) {
+      failed.push(row.symbol)
+      details.push(row.symbol + ' · ' + (error instanceof Error ? error.message : '财报请求失败'))
     }
   }
-  return { refreshed, failed, monitor: latestMonitor }
+  return { refreshed, unchanged, failed, details, monitor: stale.length ? await monitorWithContext() : report }
 }
 
 // Refresh live SEC/Eastmoney financial snapshot & auto_metric sentinels without altering manual valuation inputs.
-export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
+export async function refreshFinancials(
+  rawSymbol: string,
+  watchOnly = false,
+): Promise<ReturnType<typeof monitor> & { financialUpdate?: { advanced: boolean; message: string } }> {
   const state = load()
   const existing = find(state, rawSymbol)
   const verified = existing.review_status === 'verified'
@@ -832,7 +836,7 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
   const metricMap: MetricMap = {
     pe: snap.pe,
     pb: 'pb' in snap ? snap.pb : null,
-    opm_pct: snap.ebit_margin_pct,
+    opm_pct: snap.market === 'HK' ? snap.reported_opm_pct : snap.ebit_margin_pct,
     fcf_to_ni_pct: snap.fcf_to_ni_pct,
     nd_ebitda: snap.market === 'US' && 'broad_nd_ebitda' in snap ? snap.broad_nd_ebitda : snap.nd_ebitda,
     roe_pct: snap.roe_pct,
@@ -842,7 +846,12 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
         : null,
   }
   const end = String(snap.report_end).slice(0, 10)
-  // Screening proxies (HK margins/cash flows, domestic median ROE, estimated EBITDA)
+  if (!validDay(end)) throw Error('公开财报期末无效，保留原数据')
+  if (snap.market === 'HK' && snap.latest_disclosed > end)
+    throw Error(snap.latest_disclosed + ' 缺少同口径数据，无法计算近十二个月财报，保留原记录')
+  const before = filingStatus(existing).financial_period
+  if (validDay(before) && end < before) throw Error('数据源仅提供 ' + end + '，已保留较新的 ' + before)
+  // Screening proxies (HK cash flows, domestic median ROE, estimated EBITDA)
   // must not independently confirm or dismiss a company-specific observation.
   const equity = snap.equity_b
   const tangible = equity - snap.goodwill_b
@@ -850,7 +859,7 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
   observeMetrics(
     book,
     {
-      opm_pct: snap.market === 'HK' ? null : metricMap.opm_pct,
+      opm_pct: metricMap.opm_pct,
       fcf_to_ni_pct: snap.market === 'HK' ? null : metricMap.fcf_to_ni_pct,
       nd_ebitda: snap.market === 'US' && aligned ? metricMap.nd_ebitda : null,
       roe_pct: aligned && equity > 0 ? round((100 * snap.ni_b) / equity, 2) : null,
@@ -884,15 +893,27 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
   const nextTarget: Target = {
     ...existing,
     source: 'custom',
-    forensic_summary: fresh.forensic_summary,
+    forensic_summary: {
+      ...fresh.forensic_summary,
+      ...(snap.market === 'HK' ? { reported_opm_pct: snap.reported_opm_pct } : {}),
+      checked_at: now(),
+    },
     financial_source: fresh.financial_source,
     sentinels: updatedSentinels,
-    analyzed_at: now(),
   }
   state.custom = state.custom.filter((c) => c.symbol !== existing.symbol)
   state.custom.push(nextTarget)
   state.quotes[existing.quote_code] = q
-  return commit(state, state.revision)
+  const advanced = !validDay(before) || end > before
+  const anchor = modelPeriod(nextTarget)
+  const message =
+    existing.symbol +
+    ' · ' +
+    (advanced
+      ? '财报已更新 ' + (validDay(before) ? before + ' → ' : '') + end
+      : '已检查，暂无新一期财报 · ' + end) +
+    (anchor && anchor !== end ? ' · 估值仍基于 ' + anchor : '')
+  return { ...commit(state, state.revision), financialUpdate: { advanced, message } }
 }
 
 // Only opted-in, due automatic metrics. No AI or publishing in unattended work.

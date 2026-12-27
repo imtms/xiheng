@@ -736,27 +736,78 @@ export function hkSnapshot(
   meta?: { name?: string; sector?: string },
 ) {
   if (!main.length) return null
-  const annualRows = main.filter((r) => {
-    const type = String(r.DATE_TYPE_CODE || '')
-    return type === '001' || dateOf(r).endsWith('12-31') || dateOf(r).endsWith('03-31')
-  })
-  const rows = annualRows.length ? annualRows.slice(0, 5) : main.slice(0, 5)
-  const latest = rows[0]
-  const rawCurr = String(latest.CURRENCY || 'CNY').toUpperCase()
+  // Keep history annual, but roll cumulative interim flows to trailing twelve months.
+  const ordered = main
+    .filter((r) => Number.isFinite(Date.parse(dateOf(r))))
+    .sort((a, b) => dateOf(b).localeCompare(dateOf(a)))
+  const rows = ordered
+    .filter((r) => {
+      if (r.DATE_TYPE_CODE) return String(r.DATE_TYPE_CODE).padStart(3, '0') === '001'
+      if (r.REPORT_TYPE)
+        return /年报|年度报告/.test(String(r.REPORT_TYPE)) && !/半年/.test(String(r.REPORT_TYPE))
+      return dateOf(r).endsWith(String(r.FISCAL_YEAR || '12-31'))
+    })
+    .slice(0, 5)
+  const annual = rows[0],
+    recent = ordered[0]
+  if (!annual) return null
+  const lastYear = (day: string) => String(Number(day.slice(0, 4)) - 1) + day.slice(4)
+  const prior = ordered.find((r) => dateOf(r) === lastYear(dateOf(recent)))
+  const currency = (r: Statement) => String(r.CURRENCY || 'CNY').toUpperCase()
+  const metric = (r: Statement, ...keys: string[]) => {
+    for (const key of keys) {
+      const value = r[key]
+      if (value != null && value !== '' && Number.isFinite(Number(value))) return Number(value)
+    }
+    return null
+  }
+  const sales = (r: Statement) => metric(r, 'OPERATE_INCOME', 'TOTAL_OPERATE_INCOME')
+  const profit = (r: Statement) => metric(r, 'HOLDER_PROFIT', 'PARENT_NETPROFIT')
+  const interim =
+    recent !== annual &&
+    prior &&
+    dateOf(prior) < dateOf(annual) &&
+    (!recent.START_DATE ||
+      !prior.START_DATE ||
+      lastYear(String(recent.START_DATE).slice(0, 10)) === String(prior.START_DATE).slice(0, 10)) &&
+    [recent, annual, prior].every(
+      (r) => currency(r) === currency(recent) && profit(r) != null && sales(r) != null,
+    )
+  const latest = interim ? recent : annual
+  const trailing = (read: (r: Statement) => number | null) => {
+    const fy = read(annual)
+    if (!interim || !prior) return fy
+    const current = read(recent),
+      previous = read(prior)
+    return fy == null || current == null || previous == null ? null : fy + current - previous
+  }
+  const operating = metric(latest, 'OPERATE_PROFIT')
+  const revenue = sales(latest)
+  const reportedMargin =
+    latest === recent && operating != null && revenue != null && revenue > 0
+      ? round((100 * operating) / revenue, 2)
+      : null
+  const rawCurr = currency(latest)
   const fxToHkd =
     rawCurr.includes('HKD') || rawCurr.includes('港')
       ? 1
       : rawCurr.includes('USD') || rawCurr.includes('美')
         ? macro.usd_cny / macro.hkd_cny
         : 1 / macro.hkd_cny
-  const rev = (num(latest, 'OPERATE_INCOME') || num(latest, 'TOTAL_OPERATE_INCOME')) * fxToHkd
-  const ni = (num(latest, 'HOLDER_PROFIT') || num(latest, 'PARENT_NETPROFIT')) * fxToHkd
+  const rev = (trailing(sales) ?? 0) * fxToHkd
+  const ni = (trailing(profit) ?? 0) * fxToHkd
   const bps = (num(latest, 'BPS') || num(latest, 'BVPS')) * fxToHkd
-  const eps = (num(latest, 'BASIC_EPS') || num(latest, 'EPS_BASIC')) * fxToHkd
+  const eps = (trailing((r) => metric(r, 'BASIC_EPS', 'EPS_BASIC')) ?? 0) * fxToHkd
   if (!ni) return null
   const flags: string[] = []
   if (fxToHkd !== 1) flags.push(`港股财报原币种 ${rawCurr}，按汇率 ${round(fxToHkd, 4)} 折算 HKD`)
-  const shares = sharesAtPrice(eps > 0 ? ni / eps : 0, price, cap, 0.12, flags)
+  const shares = sharesAtPrice(
+    num(latest, 'ISSUED_COMMON_SHARES') || (eps > 0 ? ni / eps : 0),
+    price,
+    cap,
+    0.12,
+    flags,
+  )
   if (shares <= 0) return null
   const mcap = price * shares
   const roes = rows.map((r) => num(r, 'ROE_AVG') || num(r, 'ROE_YEARLY')).filter((v) => v !== 0)
@@ -770,16 +821,33 @@ export function hkSnapshot(
   const margins = rows
     .map((r) => {
       const rVal = num(r, 'OPERATE_INCOME') || num(r, 'TOTAL_OPERATE_INCOME')
+      const op = metric(r, 'OPERATE_PROFIT')
+      if (op != null && rVal > 0) return (100 * op) / rVal
       const np = num(r, 'HOLDER_PROFIT') || num(r, 'PARENT_NETPROFIT')
       const npm = num(r, 'NET_PROFIT_RATIO')
       return npm > 0 ? npm / 0.82 : rVal > 0 ? (np / rVal / 0.82) * 100 : 0
     })
     .filter((v) => v > 0)
   const isFin = cnFinancialNameRe.test(`${meta?.name || ''} ${meta?.sector || ''}`)
-  const cfo = num(latest, 'PER_NETCASH_OPERATE') * fxToHkd * shares
-  const estEbit = margins[0] && rev > 0 ? (rev * margins[0]) / 100 : ni / 0.82
+  const cfo =
+    (trailing((r) => metric(r, 'NETCASH_OPERATE')) ??
+      (trailing((r) => metric(r, 'PER_NETCASH_OPERATE')) ?? 0) * shares) * fxToHkd
+  const trailingOperating = trailing((r) => metric(r, 'OPERATE_PROFIT'))
+  const margin =
+    trailingOperating != null && rev > 0
+      ? (100 * trailingOperating * fxToHkd) / rev
+      : interim && rev > 0
+        ? (ni / rev / 0.82) * 100
+        : (margins[0] ?? null)
+  const estEbit = margin && rev > 0 ? (rev * margin) / 100 : ni / 0.82
   const equity = bps > 0 ? bps * shares : 0
-  const stats = cycle(margins, revSeries, rev, margins[0] ?? null, flags)
+  const stats = cycle(
+    margins,
+    revSeries.map((n) => n * fxToHkd),
+    rev,
+    margin,
+    flags,
+  )
   return {
     symbol,
     market: 'HK' as const,
@@ -787,6 +855,8 @@ export function hkSnapshot(
     price,
     report_end: dateOf(latest),
     bs_date: dateOf(latest),
+    latest_disclosed: dateOf(recent),
+    reported_opm_pct: reportedMargin,
     mkt_cap_b: round(mcap / B),
     ev_b: round(mcap / B),
     rev_b: billions(rev || null),

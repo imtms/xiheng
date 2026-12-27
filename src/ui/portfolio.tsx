@@ -73,8 +73,13 @@ export function Ladder({
                 </small>
               )}
               {r.report_updated && <small className="badge watch">报告已更新</small>}
+              {r.model_period && r.financial_period && r.model_period !== r.financial_period && (
+                <small>估值基准 {r.model_period}</small>
+              )}
               {r.staleness_days != null && r.staleness_days > 120 && (
-                <small className="badge danger">账龄 {r.staleness_days}天</small>
+                <small className={'badge ' + (r.staleness_days > 185 ? 'danger' : 'watch')}>
+                  {r.checked_today ? '今日已查' : '财报期末'} · {r.financial_period}
+                </small>
               )}
             </div>
           )}
@@ -304,7 +309,8 @@ export function Home({
   const waiting = admin?.targets.filter((t) => t.status === 'waiting').length || 0
   const unimportedReports = reports.filter((r) => convertible(r) && !existingSet.has(symbolKey(r.symbol)))
   const updatedReports = allRows.filter((r) => r.report_updated)
-  const staleRows = allRows.filter((r) => r.staleness_days != null && r.staleness_days > 120)
+  const aged = allRows.filter((r) => r.staleness_days != null && r.staleness_days > 120)
+  const staleRows = aged.filter((r) => !r.checked_today)
   const freshUndervalued = (scan?.passed || []).filter(
     (r) =>
       !r.valuation_error &&
@@ -409,23 +415,31 @@ export function Home({
                 {autoBusy === '同步报告中…' ? autoBusy : '同步新报告与未调整草稿'}
               </button>
             )}
+            {aged.length > staleRows.length && (
+              <small>今日已检查 {aged.length - staleRows.length} 只财报，距期末仍超过 120 天</small>
+            )}
             {staleRows.length > 0 && (
               <button
                 disabled={!!autoBusy}
                 onClick={() =>
-                  runAuto('刷新陈旧财报…', async () => {
-                    const r = await api<{ refreshed: string[]; failed: string[]; monitor: Monitor }>(
-                      'refresh-stale-financials',
-                      { max_days: 120 },
-                    )
+                  runAuto('检查公开财报…', async () => {
+                    const r = await api<{
+                      refreshed: string[]
+                      unchanged: string[]
+                      failed: string[]
+                      details: string[]
+                      monitor: Monitor
+                    }>('refresh-stale-financials', { max_days: 120 })
                     onMonitor?.(
                       r.monitor,
-                      `已刷新 ${r.refreshed.length} 只陈旧财报${r.failed.length ? `（跳过 ${r.failed.length} 只）` : ''}`,
+                      r.details.length === 1
+                        ? r.details[0]
+                        : `财报更新 ${r.refreshed.length} 只 · 暂无新一期 ${r.unchanged.length} 只 · 检查失败 ${r.failed.length} 只${r.failed.length ? '（' + r.failed.join('、') + '）' : ''}`,
                     )
                   })
                 }
               >
-                {autoBusy === '刷新陈旧财报…' ? autoBusy : `一键刷新陈旧财报 (${staleRows.length})`}
+                {autoBusy === '检查公开财报…' ? autoBusy : `检查财报更新 (${staleRows.length})`}
               </button>
             )}
             {freshUndervalued.length > 0 && (

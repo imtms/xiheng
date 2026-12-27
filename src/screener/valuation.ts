@@ -157,6 +157,29 @@ export const gateNames = {
   VETO: '一票否决',
 }
 export type Gate = keyof typeof gateNames
+export function modelPeriod(t: Target) {
+  const model = t.lab?.origin ?? t
+  if (model.model_type === 'fcff_dcf') return model.bridge.bs_date
+  if (model.model_type === 'insurer_excess_return') return model.bs_date
+  return String(t.forensic_summary?.report_end || '')
+}
+
+// Quote dates and financial check timestamps must never reset a filing's age.
+export function filingStatus(t: Target, day = now().slice(0, 10)) {
+  const model_period = modelPeriod(t)
+  const financial_period = String(t.forensic_summary?.report_end || model_period).slice(0, 10)
+  const checked_at = String(t.forensic_summary?.checked_at || '')
+  const age = (Date.parse(day) - Date.parse(financial_period)) / 86400000
+  const staleness_days = Number.isInteger(age) && age >= 0 ? age : null
+  return {
+    model_period,
+    financial_period,
+    checked_at,
+    checked_today: checked_at.slice(0, 10) === day,
+    staleness_days,
+  }
+}
+
 export function evaluate(t: Target, price: number, macro = fallbackMacro, date = now().slice(0, 10)) {
   if (!Number.isFinite(price) || price <= 0) throw Error('价格必须为正数')
   const p = projection(t, price, date, macro.hkd_cny)
@@ -210,16 +233,6 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
       : t.model_type === 'fcff_dcf'
         ? implied10yRevCagr(t, price, date)
         : { pct: null, bound: '' as const }
-  const anchorDate =
-    t.model_type === 'fcff_dcf'
-      ? t.bridge.bs_date
-      : t.model_type === 'insurer_excess_return'
-        ? t.bs_date
-        : String(t.forensic_summary?.report_end || t.report_date || '')
-  const staleness_days =
-    anchorDate && Number.isFinite(Date.parse(anchorDate)) && Number.isFinite(Date.parse(date))
-      ? Math.max(0, Math.round((Date.parse(date) - Date.parse(anchorDate)) / 86400000))
-      : null
   const evidence_tier =
     t.evidence_tier ||
     (t.source === 'preset'
@@ -258,7 +271,7 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     real_factor: t.real_factor,
     review_status: t.review_status,
     evidence_tier,
-    staleness_days,
+    ...filingStatus(t),
     external_rating: t.external_rating,
     flag_count: risks.length,
     price: round(price),

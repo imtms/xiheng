@@ -1,6 +1,6 @@
 import { policy, type Target } from './model.js'
 import { today, validDay, plusDays, type Signal } from './watch.js'
-import type { Evaluation, Gate } from './valuation.js'
+import { modelPeriod, type Evaluation, type Gate } from './valuation.js'
 
 // The report lifecycle is independent. Only evidence from the private copy is read here.
 export type Evidence = {
@@ -55,13 +55,8 @@ export function decide({
     if (typeof fs.sbc_pct === 'number' && fs.sbc_pct > rules.max_sbc_to_rev_veto_pct)
       veto.push('股权激励占比超过 ' + rules.max_sbc_to_rev_veto_pct + '%')
   }
-  const model = t.lab?.origin ?? t
   const period =
-    model.model_type === 'fcff_dcf'
-      ? model.bridge.bs_date
-      : model.model_type === 'insurer_excess_return'
-        ? model.bs_date
-        : String(fs?.report_end || e?.financialDate || '')
+    modelPeriod(t) || ((t.lab?.origin ?? t).model_type === 'oe_anchor' ? e?.financialDate || '' : '')
   const day = today()
   const stale = (value: string) => !validDay(value) || value > day || value < plusDays(day, -185)
   if (stale(period)) (preset ? holds : gaps).push('估值财报期末无效或超过 185 天')

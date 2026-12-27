@@ -194,8 +194,11 @@ export function Research({
     setBusy(true)
     setActionMsg('正在刷新公开财报…')
     try {
-      const next = await api<Monitor>('target/' + encodeURIComponent(t.symbol) + '/refresh-financials', {})
-      saved(next, t.symbol + ' 已刷新公开财报（人工估值假设保持不变）')
+      const next = await api<Monitor & { financialUpdate: { message: string } }>(
+        'target/' + encodeURIComponent(t.symbol) + '/refresh-financials',
+        {},
+      )
+      saved(next, next.financialUpdate.message)
     } catch (e) {
       setActionMsg(errorText(e))
       setBusy(false)
@@ -314,9 +317,23 @@ export function Research({
             <p>{d.decision.reasons.join('；') || d.decision.hint}</p>
             {d.decision.reviewNote && <p>{d.decision.reviewNote}</p>}
             <small>
-              财报期末 {d.decision.period || '未知'} · 原始基准隐含 IRR {d.decision.source_bound}
+              估值基准期末 {d.decision.period || '未知'} · 原始基准隐含 IRR {d.decision.source_bound}
               {pct(d.decision.source_irr)} · 模拟价不参与判断
             </small>
+            {d.work && (
+              <p>
+                公开财报期末 {d.work.financial_period || '未知'}
+                {d.work.staleness_days != null ? ' · 距今 ' + d.work.staleness_days + ' 天' : ''}
+                <br />
+                最近检查 {d.work.checked_at || '暂无记录'} · 刷新公开财报会保留估值假设
+                {d.work.model_period && d.work.financial_period > d.work.model_period && (
+                  <>
+                    <br />
+                    公开财报已更新，请另行复核估值基准。
+                  </>
+                )}
+              </p>
+            )}
           </div>
           {d.reportError && <p className="callout watch">{d.reportError}</p>}
           {d.report_updated && report && convertible(report.listing) && (

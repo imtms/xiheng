@@ -123,7 +123,7 @@ export function Comparison({ data }: { data: Sources }) {
     })
   const axes: [string, (item: (typeof items)[number]) => string][] = [
     ['估值模型', (i) => i.model],
-    ['财报期末', (i) => i.period || '—'],
+    ['估值基准期末', (i) => i.period || '—'],
     ['估值日', (i) => i.asOf || '—'],
     ['价格日期', (i) => i.quote || '—'],
     ['股价', (i) => money(i.r)],
@@ -167,6 +167,11 @@ export function Comparison({ data }: { data: Sources }) {
           </div>
         ))}
       </div>
+      {work?.checked_at && (
+        <p className="muted">
+          公开财报期末 {work.financial_period} · 最近检查 {work.checked_at} · 估值基准单独维护
+        </p>
+      )}
       {items.some((i) => i.params) && (
         <details>
           <summary>对照基准假设</summary>
@@ -347,6 +352,8 @@ export function CompareDialog({
 }
 const fieldLabels: Record<string, string> = {
   report_end: '财报期末',
+  checked_at: '最近检查',
+  reported_opm_pct: '当期营业利润率',
   revenue_b: '收入',
   equity_b: '净资产',
   goodwill_b: '商誉',
@@ -356,7 +363,7 @@ const fieldLabels: Record<string, string> = {
   cash_b: '现金',
   debt_b: '债务',
   fcf_ex_sbc_b: '调整后自由现金流',
-  ebit_margin_pct: 'EBIT 率',
+  ebit_margin_pct: '近十二个月 EBIT 率',
   med_5y_opm_pct: '五年 EBIT 率中位数',
   mkt_cap_b: '建模市值',
   roic_pct: 'ROIC',
