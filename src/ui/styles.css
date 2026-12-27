@@ -417,6 +417,10 @@ nav b {
   margin-left: auto;
   font-weight: 550;
 }
+#tab-risk {
+  gap: var(--s);
+  white-space: nowrap;
+}
 #tab-risk b {
   background: var(--pink);
   border-radius: 6px;
@@ -2093,6 +2097,8 @@ a.citation {
 .flow-path a:first-child {border:1px dashed var(--edge)}
 .flow-path button,.flow-path :is(a,button):hover {border-color:var(--green);color:var(--green);background:var(--wash)}
 .flow-path button small {color:inherit}
+#research-table th:nth-child(2) button {margin-left:0}
+#research-table .research-actions {gap:var(--l)}
 .decision-cell {font-size:var(--xs);max-width:200px;min-width:130px;text-align:left;white-space:normal}
 .decision-cell small {display:block;margin-top:4px}
 .workflow-note {color:var(--ink);background:var(--soft);margin-bottom:var(--l)}

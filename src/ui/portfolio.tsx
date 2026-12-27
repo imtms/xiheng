@@ -52,41 +52,7 @@ export function Ladder({
   const [strict, setStrict] = useState(false)
   const [extended, setExtended] = useState(false)
   const columns: Col<Row>[] = [
-    [
-      '标的',
-      (r) => (
-        <>
-          <Stock item={r} open={open} />
-          {!compact && (
-            <div className="inline">
-              <small className="badge">{tierLabels[r.evidence_tier]}</small>
-              {r.preset && <small title="可退回候选或恢复预置，不可移出">预置</small>}
-              {r.historical ? (
-                <small className="negative">历史价</small>
-              ) : (
-                r.quote_source !== 'scan' && <small>{pct(r.change_pct)}</small>
-              )}
-              {r.external_rating && (
-                <small className="badge positive">
-                  {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
-                  {r.external_rating.moat ? ' ' + r.external_rating.moat : ''}
-                </small>
-              )}
-              {r.report_updated && <small className="badge watch">报告已更新</small>}
-              {r.model_period && r.financial_period && r.model_period !== r.financial_period && (
-                <small>估值基准 {r.model_period}</small>
-              )}
-              {r.staleness_days != null && r.staleness_days > 120 && (
-                <small className={'badge ' + (r.staleness_days > 185 ? 'danger' : 'watch')}>
-                  {r.checked_today ? '今日已查' : '财报期末'} · {r.financial_period}
-                </small>
-              )}
-            </div>
-          )}
-        </>
-      ),
-      (r) => r.symbol,
-    ],
+    ['标的', (r) => <Stock item={r} open={open} />, (r) => r.symbol],
     [
       draft ? '研究进度' : '跟踪状态',
       (r) => (
@@ -94,35 +60,59 @@ export function Ladder({
           <span
             className={
               'badge ' +
-              (r.decision.label === '暂停判断'
+              (r.decision.gate === 'VETO'
                 ? 'danger'
                 : r.decision.actionable || (draft && r.decision.ready)
                   ? 'positive'
-                  : 'watch')
+                  : r.decision.reasons.length
+                    ? 'watch'
+                    : '')
             }
           >
             {r.decision.label}
           </span>
-          <small>{r.decision.hint}</small>
-          {r.decision.reviewNote && <small>{r.decision.reviewNote}</small>}
+          {!!r.decision.reasons.length && (
+            <small className={r.decision.gate === 'VETO' ? 'negative' : ''}>
+              {r.decision.gate === 'VETO' && '否决 · '}
+              {r.decision.hint}
+            </small>
+          )}
         </div>
       ),
       (r) => r.decision.label,
     ],
     ...figureColumns<Row>((r) => (r.historical ? '历史 ' : '') + (priceDay(r.price_date) || '日期未知')),
-    ['10Y IRR', (r) => pct(r.fixed_mult_irr_pct), (r) => r.fixed_mult_irr_pct],
   ]
-  if (!compact && !draft)
-    columns.splice(1, 0, [
-      '跟踪',
-      (r) => (
-        <button className="link" onClick={() => watch(r.symbol)}>
-          观察
-        </button>
-      ),
-    ])
   if (!compact && extended)
     columns.push(
+      ['10Y IRR', (r) => pct(r.fixed_mult_irr_pct), (r) => r.fixed_mult_irr_pct],
+      ['来源', (r) => tierLabels[r.evidence_tier] + (r.preset ? ' · 预置' : '')],
+      ['涨跌幅', (r) => (r.historical || r.quote_source === 'scan' ? '—' : pct(r.change_pct))],
+      [
+        '外部评级',
+        (r) =>
+          [r.external_rating?.star_rating && r.external_rating.star_rating + '★', r.external_rating?.moat]
+            .filter(Boolean)
+            .join(' ') || '—',
+      ],
+      [
+        '财报期末',
+        (r) => (
+          <>
+            {r.financial_period || '—'}
+            {r.checked_today && <small className="company">今日已查</small>}
+          </>
+        ),
+      ],
+      [
+        '估值依据',
+        (r) => (
+          <>
+            {r.model_period || '—'}
+            {r.report_updated && <small className="company">报告已更新</small>}
+          </>
+        ),
+      ],
       [
         '原始 IRR',
         (r) => (r.decision.source_bound || '') + pct(r.decision.source_irr),
@@ -148,9 +138,14 @@ export function Ladder({
   columns.push([
     '',
     (r) => (
-      <div className="inline end">
-        {!compact && r.decision.label === '待 AI 分析' && (
+      <div className="inline end research-actions">
+        {!compact && r.decision.needsAI && launch && (
           <button onClick={() => launch?.(r.symbol)}>发起分析</button>
+        )}
+        {!compact && !draft && (
+          <button className="link" onClick={() => watch(r.symbol)}>
+            观察
+          </button>
         )}
         <button className="link" onClick={() => open(r.symbol)}>
           {draft && r.decision.ready ? '核对并确认' : '查看依据'}
@@ -171,22 +166,21 @@ export function Ladder({
     onMonitor?.(next, msg)
     return msg
   }
-  const status = (r: Row) => r.decision.label
   const focus: Record<string, string> = {
-    '#ready': '可确认跟踪',
-    '#needsAI': '待 AI 分析',
+    '#ready': '待确认',
+    '#needsAI': '缺少 AI 报告',
     '#priced': '价格达标',
-    '#paused': '需处理',
+    '#paused': '待复核',
   }
-  const filters: Record<string, (r: Row) => boolean> = Object.fromEntries(
-    (draft
-      ? ['可确认跟踪', '待 AI 分析', '待补数据', '暂停判断']
-      : ['价格达标', '等待价格', '待复核', '待 AI 分析', '待补数据', '暂停判断']
-    ).map((x) => [x, (r: Row) => status(r) === x]),
+  const filters = Object.fromEntries(
+    (draft ? ['待确认', '待复核'] : ['价格达标', '等待价格', '待复核']).map((label) => [
+      label,
+      (r: Row) => r.decision.label === label,
+    ]),
   )
-  if (!draft) filters['需处理'] = (r) => !!r.decision.reasons.length
   return (
     <Table
+      id="research-table"
       rows={
         strict ? rows.filter((r) => !r.historical && r.irr_bound !== '≤' && r.strict_perp_irr_pct > 10) : rows
       }
@@ -232,13 +226,21 @@ export function Ladder({
       compact={compact}
       columns={columns}
       filters={filters}
+      moreFilters={{
+        show: extended,
+        options: {
+          '缺少 AI 报告': (r) => r.decision.needsAI,
+          已否决: (r) => r.decision.gate === 'VETO',
+          待补数据: (r) => r.decision.missingData,
+        },
+      }}
       extra={
         <>
           <button className="toggle" aria-pressed={strict} onClick={() => setStrict(!strict)}>
             基准隐含 IRR &gt; 10%
           </button>
           <button aria-pressed={extended} onClick={() => setExtended(!extended)}>
-            {extended ? '精简列' : '更多指标'}
+            {extended ? '收起' : '更多指标与筛选'}
           </button>
         </>
       }
@@ -254,11 +256,10 @@ export function Ladder({
         ) : (
           <div className="head between wrap">
             <div>
-              <h2>{draft ? '核对证据' : '长期跟踪'}</h2>
               <small>
                 {draft
-                  ? '初估需补齐 AI 报告。系统核对来源、风险和数据时效，确认后才持续跟踪。'
-                  : '价格变化不会移出标的。价格达标需原始与当前估值均过门槛、隐含 IRR 高于 10%，且无待处理风险。'}
+                  ? '核对证据后，可将「待确认」标的纳入最终列表并开始跟踪。'
+                  : '价格达标需原始和当前估值均过门槛、隐含 IRR 高于 10%，且无待处理风险。'}
               </small>
             </div>
             {draft && <button onClick={addManual}>仅建财报初估</button>}
@@ -303,7 +304,7 @@ export function Home({
   const allRows = [...m.ranked, ...m.draft_ranked]
   const existingSet = new Set([...m.researchSymbols, ...m.removedSymbols])
   const buyZone = m.ranked.filter((r) => r.decision.actionable)
-  const needsAI = m.draft_ranked.filter((r) => r.decision.label === '待 AI 分析')
+  const needsAI = m.draft_ranked.filter((r) => r.decision.needsAI)
   const ready = m.draft_ranked.filter((r) => r.decision.ready)
   const paused = m.ranked.filter((r) => r.decision.reasons.length)
   const waiting = admin?.targets.filter((t) => t.status === 'waiting').length || 0
@@ -332,10 +333,10 @@ export function Home({
   }
 
   const cards = [
-    ['waiting', '待启动分析', BookOpen, waiting],
-    ['ready', '可确认跟踪', ClipboardList, ready.length],
+    ['waiting', '待分析', BookOpen, waiting],
+    ['ready', '待确认', ClipboardList, ready.length],
     ['priced', '价格达标', TrendingUp, buyZone.length],
-    ['triggered', '触发条件', ShieldAlert, alerts.length],
+    ['triggered', '已触发条件', ShieldAlert, alerts.length],
   ] as const
   return (
     <>
@@ -385,12 +386,12 @@ export function Home({
             <Zap size={16} />
             <h2>待处理</h2>
             {!!paused.length && (
-              <a className="badge watch" href="#paused">
-                最终列表需处理 {paused.length} 只 →
+              <a className="link" href="#paused">
+                最终列表待复核 {paused.length} 只 →
               </a>
             )}
             {!!needsAI.length && (
-              <a className="badge" href="#needsAI">
+              <a className="link" href="#needsAI">
                 缺少 AI 报告 {needsAI.length} 只 →
               </a>
             )}
@@ -467,8 +468,7 @@ export function Home({
           {buyZone.length > 0 ? (
             buyZone.slice(0, 5).map((r) => (
               <button key={r.symbol} onClick={() => open(r.symbol)}>
-                <b className="green">{r.decision.gate === 'GATE_2_ADD_CORE' ? 'G2' : 'G1'}</b> {r.symbol} MoS{' '}
-                {pct(r.mos_pct)} · IRR {r.irr_bound}
+                <b className="green">{r.symbol}</b> MoS {pct(r.mos_pct)} · IRR {r.irr_bound}
                 {pct(r.strict_perp_irr_pct)}
               </button>
             ))
@@ -476,7 +476,7 @@ export function Home({
             <small className="muted">目前没有同时满足价格和风险条件的标的</small>
           )}
           {dueReviews.length > 0 && (
-            <a className="badge watch" href="#due">
+            <a className="link" href="#due">
               {dueReviews.length} 份深度报告复核到期 →
             </a>
           )}
@@ -545,11 +545,11 @@ export function Home({
           </div>
           {pending.length > 0 && (
             <a className="link" href="#pending">
-              {pending.length} 项到期或待核实 →
+              {pending.length} 项观察待复核 →
             </a>
           )}
           {alerts.slice(0, 3).map((s) => (
-            <button className="warning" key={s.sentinel_id} onClick={() => watch(s.symbol)}>
+            <button className="warning" key={s.symbol + '/' + s.sentinel_id} onClick={() => watch(s.symbol)}>
               <span>
                 <b className="negative">{s.priority}</b>
                 {s.symbol}
@@ -571,22 +571,24 @@ export function Home({
         </div>
       </div>
       <Ladder rows={m.ranked.slice(0, 5)} open={open} watch={watch} compact />
-      <div className="card padded">
-        <div className="between">
-          <h2>候选待核验</h2>
-          <a className="link" href="#draft">
-            进入候选研究
-            <ChevronRight />
-          </a>
+      {!!m.draft_ranked.length && (
+        <div className="card padded">
+          <div className="between">
+            <h2>候选研究</h2>
+            <a className="link" href="#draft">
+              进入候选研究
+              <ChevronRight />
+            </a>
+          </div>
+          <div className="inline">
+            {m.draft_ranked.slice(0, 6).map((r) => (
+              <button key={r.symbol} onClick={() => open(r.symbol)}>
+                {r.symbol} · {r.decision.label}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="inline">
-          {m.draft_ranked.slice(0, 6).map((r) => (
-            <button key={r.symbol} onClick={() => open(r.symbol)}>
-              {r.symbol} · {r.flag_count} 项预警
-            </button>
-          ))}
-        </div>
-      </div>
+      )}
     </>
   )
 }
@@ -609,7 +611,7 @@ export function Risk({
           <div className="card padded">
             <h2>宏观因子与持仓集中度</h2>
             <p className="muted">
-              根据终审 Gate 1 / 2 的 5 / 10 份示意权重计算，因子上限 {cap}% · 单股上限{' '}
+              根据最终列表 Gate 1 / 2 的 5 / 10 份示意权重计算，因子上限 {cap}% · 单股上限{' '}
               {m.factor_audit.max_single_stock_cost_pct}% · 前三合计上限 {m.factor_audit.max_top3_pct}%。
             </p>
             {m.factor_audit.actionable_count > 0 && (
@@ -659,7 +661,7 @@ export function Risk({
                     {a.name} · {a.symbol}
                   </button>
                   <div className="inline">
-                    <span className="badge">{a.review_status === 'verified' ? '终审' : '候选'}</span>
+                    <small>{a.review_status === 'verified' ? '最终列表' : '候选研究'}</small>
                     <b>H 股折价 {pct(a.h_discount_pct)}</b>
                   </div>
                 </div>

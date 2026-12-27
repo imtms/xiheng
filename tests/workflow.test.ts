@@ -32,11 +32,34 @@ const input = {
 test('tracking eligibility and price signals are independent', () => {
   const draft = decide({ ...input, target: { ...t, review_status: 'draft' } })
   assert.ok(draft.ready && !draft.actionable)
+  assert.equal(draft.label, '待确认')
+  assert.equal(decide(input).label, '价格达标')
   assert.equal(decide(input).actionable, true)
   const expensive = decide({ ...input, current: { ...v, strict_perp_irr_pct: 10 } })
   assert.ok(expensive.ready && !expensive.actionable)
   assert.equal(expensive.label, '等待价格')
   assert.ok(decide(input).reviewNote.includes('反方论证'))
+})
+test('review labels preserve reasons, candidate actions and P0 veto priority', () => {
+  const target = { ...t, review_status: 'draft' as const }
+  const missing = decide({ ...input, target, evidence: undefined })
+  assert.equal(missing.label, '待复核')
+  assert.ok(missing.needsAI && !missing.ready)
+  const stale = decide({ ...input, target, historical: true })
+  assert.ok(!stale.needsAI && stale.missingData && !stale.ready)
+  assert.equal(stale.label, '待复核')
+  const due = decide({ ...input, target, evidence: { ...evidence, due: true } })
+  assert.equal(due.label, '待确认')
+  assert.ok(due.ready && !due.actionable && due.reasons.length)
+  const blocked = decide({
+    ...input,
+    current: { ...v, ai_wall: 'L3' },
+    signals: [{ ...signal, breached: true, status: '已触发' }],
+  })
+  assert.equal(blocked.label, '待复核')
+  assert.equal(blocked.gate, 'VETO')
+  assert.equal(blocked.hint, 'P0 已触发')
+  assert.ok(blocked.reasons.includes('AI 风险 L3') && !blocked.actionable)
 })
 test('manual model changes cannot override the original, source evidence or veto', () => {
   assert.equal(decide({ ...input, original: { ...v, strict_perp_irr_pct: 8 } }).actionable, false)
@@ -63,6 +86,7 @@ test('P0 pauses price signals while retaining tracking and stale data cannot ale
     { ...signal, status: '已暂停', previousHit: true },
   ]) {
     const state = decide({ ...input, signals: [s] })
+    assert.equal(state.label, '待复核')
     assert.ok(state.ready && !state.actionable)
   }
   assert.ok(!decide({ ...input, signals: [] }).actionable)

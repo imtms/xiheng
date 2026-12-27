@@ -281,36 +281,39 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
           }
           extra={
             <button aria-pressed={extended} onClick={() => setExtended(!extended)}>
-              {extended ? '精简列' : '更多指标'}
+              {extended ? '收起' : '更多指标与筛选'}
             </button>
           }
           onReset={() => setExtended(false)}
           rows={[...scan.passed, ...scan.rejected]}
           filters={{
-            初估值得精算: (r) => r.passed && r.draft_verdict === '初估值得精算',
-            '安全边际 > 0%': (r) => r.passed && (r.mos_pct ?? -100) > 0,
             已通过: (r) => r.passed,
             未通过: (r) => !r.passed,
-            存在预警: (r) => r.warnings.length > 0,
+          }}
+          moreFilters={{
+            show: extended,
+            options: {
+              初估值得精算: (r) => r.passed && r.draft_verdict === '初估值得精算',
+              '安全边际 > 0%': (r) => r.passed && (r.mos_pct ?? -100) > 0,
+              存在预警: (r) => r.warnings.length > 0,
+            },
           }}
           defaultFilter={dismissed ? '' : '已通过'}
           columns={[
             ['标的', (r) => <Stock item={r} open={dismissed ? undefined : compare} />, (r) => r.symbol],
             [
-              '初估结论',
-              (r) =>
-                r.draft_verdict ? (
-                  <span className={'badge ' + (r.draft_verdict === '初估值得精算' ? 'positive' : 'watch')}>
-                    {r.draft_verdict}
-                  </span>
-                ) : (
-                  '—'
-                ),
-              (r) => r.draft_verdict,
+              '初筛',
+              (r) => (
+                <span className={'badge ' + (r.passed ? 'positive' : 'danger')}>
+                  {r.passed ? '已通过' : '未通过'}
+                </span>
+              ),
+              (r) => Number(r.passed),
             ],
             ...figureColumns<ScanRow>(() => priceDay(scan.generated_at)),
             ...(extended
               ? ([
+                  ['初估结论', (r) => r.draft_verdict || '—', (r) => r.draft_verdict],
                   [
                     '隐含 10Y 增速',
                     (r) => (r.implied_rev_bound || '') + pct(r.implied_10y_rev_cagr_pct),
@@ -325,12 +328,12 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                     (r) => (
                       <div className="inline">
                         {r.external_rating && (
-                          <span className="badge positive">
+                          <span>
                             {r.external_rating.star_rating ? r.external_rating.star_rating + '★' : ''}
                             {r.external_rating.moat ? ' ' + r.external_rating.moat : ''}
                           </span>
                         )}
-                        {r.ah_pair_code && <span className="badge">{r.ah_pair_code}</span>}
+                        {r.ah_pair_code && <span>{r.ah_pair_code}</span>}
                         {!r.external_rating && !r.ah_pair_code && '—'}
                       </div>
                     ),
@@ -341,8 +344,14 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
               '财务核查',
               (r) => (
                 <details>
-                  <summary className={r.passed ? '' : 'negative'}>
-                    {r.passed ? '通过' : '未通过'} · {r.warnings.length} 项预警
+                  <summary className={r.passed && !r.valuation_error ? '' : 'negative'}>
+                    {r.valuation_error
+                      ? '估值异常'
+                      : r.fail_reasons.length
+                        ? r.fail_reasons.length + ' 项未通过'
+                        : r.warnings.length
+                          ? r.warnings.length + ' 项预警'
+                          : '查看依据'}
                   </summary>
                   {r.valuation_error && <p>{r.valuation_error}</p>}
                   {r.report_end} · {r.indices.join(' / ')}
@@ -390,7 +399,7 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
 }
 type Task = Admin['targets'][number]
 type RecordRow = Partial<Listing> & { symbol: string; report?: Listing; task?: Task }
-const labels = { waiting: '等待分析', analyzing: '分析中', ready: '分析完成', failed: '分析失败' }
+const labels = { waiting: '待分析', analyzing: '分析中', ready: '已完成', failed: '分析失败' }
 
 export function Library({
   reports,
@@ -432,7 +441,7 @@ export function Library({
     verified.has(symbolKey(r.symbol))
       ? '最终列表'
       : known(r)
-        ? '候选'
+        ? '候选研究'
         : removed.has(symbolKey(r.symbol))
           ? '已移出'
           : '未加入'
@@ -501,7 +510,7 @@ export function Library({
       open={compare}
       defaultFilter={
         location.hash === '#waiting'
-          ? '等待分析'
+          ? '待分析'
           : location.hash === '#due'
             ? '到期复核'
             : location.hash === '#reports'
@@ -532,7 +541,10 @@ export function Library({
               <button
                 disabled={busy || revision == null}
                 onClick={() =>
-                  run(() => sync(), '将所有可导入的新报告加入候选并同步未调整草稿，跳过已移出和终审。继续？')
+                  run(
+                    () => sync(),
+                    '将所有可导入的新报告加入候选并同步未调整草稿，跳过已移出和最终列表中的标的。继续？',
+                  )
                 }
               >
                 同步全部适用报告
@@ -572,7 +584,7 @@ export function Library({
       }
       extra={
         <button aria-pressed={more} onClick={() => setMore(!more)}>
-          {more ? '精简列' : '更多指标'}
+          {more ? '收起' : '更多指标与筛选'}
         </button>
       }
       batches={[
@@ -590,32 +602,27 @@ export function Library({
           run: remove,
         },
       ]}
+      onReset={() => setMore(false)}
       filters={{
-        已有报告: (r) => !!r.report,
-        等待分析: (r) => r.task?.status === 'waiting',
+        待分析: (r) => r.task?.status === 'waiting',
         分析中: (r) => r.task?.status === 'analyzing',
         分析失败: (r) => r.task?.status === 'failed',
-        待推送: (r) => !!r.task?.pendingPush,
-        到期复核: due,
-        可带入: eligible,
-        已在研究: known,
-        仅查阅: (r) => !!r.report && !known(r) && !convertible(r.report),
-        '隐含 IRR > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
+        已完成: (r) => !r.task || r.task.status === 'ready',
+      }}
+      moreFilters={{
+        show: more,
+        options: {
+          已有报告: (r) => !!r.report,
+          待推送: (r) => !!r.task?.pendingPush,
+          到期复核: due,
+          可带入: eligible,
+          已在研究: known,
+          仅查阅: (r) => !!r.report && !known(r) && !convertible(r.report),
+          '隐含 IRR > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
+        },
       }}
       columns={[
-        [
-          '标的',
-          (r) => (
-            <>
-              <Stock item={r} open={compare} />
-              <small>私人研究 · {research(r)}</small>
-              {r.report && !known(r) && !eligible(r) && (
-                <small className="company">报告仅查阅 · 无可转换估值</small>
-              )}
-            </>
-          ),
-          (r) => r.symbol,
-        ],
+        ['标的', (r) => <Stock item={r} open={compare} />, (r) => r.symbol],
         [
           '分析与发布',
           (r) => {
@@ -629,26 +636,19 @@ export function Library({
                 >
                   {labels[t.status]}
                 </span>
-                {t.pendingPush ? (
-                  <b className="badge watch">待推送</b>
-                ) : t.lastPublishedAt ? (
-                  <small> 已发布</small>
-                ) : null}
+                {t.pendingPush && <small className="company">待推送</small>}
                 {t.lastError && (
                   <details className="detail">
                     <summary>查看错误</summary>
                     {t.lastError}
                   </details>
                 )}
-                <small className="company">
-                  {t.lastAnalyzedAt ? '分析 ' + date(t.lastAnalyzedAt) : '加入 ' + date(t.requestedAt)}
-                </small>
               </div>
             ) : (
-              <small>报告已入库</small>
+              <span className="badge positive">已完成</span>
             )
           },
-          (r) => r.task?.status,
+          (r) => r.task?.status ?? 'ready',
         ],
         [
           '复核安排',
@@ -674,6 +674,8 @@ export function Library({
         ),
         ...(more
           ? ([
+              ['私人研究', (r) => research(r)],
+              ['加入时间', (r) => date(r.task?.requestedAt), (r) => r.task?.requestedAt],
               [
                 '情景目标价',
                 (r) => (
@@ -715,7 +717,7 @@ export function Library({
                       {research(r) === '已移出' ? '重新带入' : '加入候选'}
                     </button>
                   ) : r.report ? (
-                    <small>仅查阅</small>
+                    <small title="无可转换估值">仅查阅</small>
                   ) : null}
                   {t && !t.hasAnalysis && (
                     <button disabled={disabled} onClick={() => analyze(false)}>

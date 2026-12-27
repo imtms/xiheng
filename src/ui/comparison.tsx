@@ -93,7 +93,7 @@ export function Comparison({ data }: { data: Sources }) {
   }[] = []
   if (work)
     items.push({
-      title: work.review_status === 'verified' ? '终审' : '候选',
+      title: work.review_status === 'verified' ? '最终列表' : '候选研究',
       model: models[work.model_type],
       asOf: work.valuation_date,
       period: String(work.financialDate || ''),

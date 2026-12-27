@@ -123,6 +123,7 @@ export function Table<T extends Item>({
   columns,
   id,
   filters,
+  moreFilters,
   defaultFilter = '',
   extra,
   onReset,
@@ -137,6 +138,7 @@ export function Table<T extends Item>({
   columns: Col<T>[]
   id?: string
   filters?: Record<string, (row: T) => boolean>
+  moreFilters?: { show: boolean; options: Record<string, (row: T) => boolean> }
   defaultFilter?: string
   extra?: ReactNode
   onReset?: () => void
@@ -162,14 +164,16 @@ export function Table<T extends Item>({
     }
   }
   const markets = [...new Set(rows.map(group).filter(Boolean))]
+  // Keep deep links and active refinements visible when the extra columns are collapsed.
+  const predicate = filters?.[filter] ?? moreFilters?.options[filter]
   useEffect(() => {
     if (market && !markets.includes(market)) setMarket('')
-    if (filter && !filters?.[filter]) setFilter('')
-  }, [market, filter, markets, filters])
+    if (filter && !predicate) setFilter('')
+  }, [market, filter, markets, predicate])
   const data = rows.filter(
     (r) =>
       (!market || market === group(r)) &&
-      (!filter || filters?.[filter]?.(r)) &&
+      (!filter || predicate?.(r)) &&
       ((r.symbol + ' ' + r.name).toLowerCase().includes(query.trim().toLowerCase()) ||
         symbolKey(r.symbol) === symbolKey(query.trim())),
   )
@@ -262,6 +266,15 @@ export function Table<T extends Item>({
               {Object.keys(filters).map((f) => (
                 <option key={f}>{f}</option>
               ))}
+              {moreFilters && (moreFilters.show || moreFilters.options[filter]) && (
+                <optgroup label="更多筛选">
+                  {Object.keys(moreFilters.options)
+                    .filter((f) => moreFilters.show || f === filter)
+                    .map((f) => (
+                      <option key={f}>{f}</option>
+                    ))}
+                </optgroup>
+              )}
             </select>
           )}
           {extra}

@@ -16,17 +16,19 @@ import {
 import type { WatchView } from '../screener/watch-service.js'
 import { api, errorText, Modal, Table, type Open } from './common.js'
 
-const order = ['已触发', '已到期', '待核实', '未触发', '已暂停']
+function watchLabel(status: string) {
+  return status === '待核实' || status === '已到期' ? '待复核' : status
+}
+const order = ['已触发', '待复核', '未触发', '已暂停', '未设置']
+const urgency = (status: string) => order.indexOf(watchLabel(status))
 function Badge({ status }: { status: string }) {
+  const label = watchLabel(status)
   const tone =
-    status === '已触发'
-      ? 'danger'
-      : status === '未触发'
-        ? 'positive'
-        : ['待核实', '已到期'].includes(status)
-          ? 'watch'
-          : ''
-  return <span className={'badge ' + tone}>{status}</span>
+    label === '已触发' ? 'danger' : label === '未触发' ? 'positive' : label === '待复核' ? 'watch' : ''
+  return <span className={'badge ' + tone}>{label}</span>
+}
+function reviewReason(s: Signal) {
+  return s.status === '已到期' ? '已到期' : s.status === '待核实' ? s.issue || '待核实' : ''
 }
 export function WatchQueue({
   data,
@@ -58,7 +60,7 @@ export function WatchQueue({
       rows.length +
       ' 项观察，涉及 ' +
       grouped.size +
-      ' 只终审标的'
+      ' 只标的'
     onMonitor(next, msg)
     return msg
   }
@@ -74,28 +76,29 @@ export function WatchQueue({
   const units = data.watchTargets
     .filter((t) => (t.symbol + ' ' + t.name).toLowerCase().includes(query.trim().toLowerCase()))
     .map((t) => {
-      const signals = bySymbol.get(t.symbol) ?? []
-      const visible = signals
-        .filter(
-          (s) =>
-            filter === '全部' ||
-            s.status === filter ||
-            (filter === '待复核' && ['待核实', '已到期'].includes(s.status)),
-        )
-        .sort(
-          (a, b) => order.indexOf(a.status) - order.indexOf(b.status) || a.priority.localeCompare(b.priority),
-        )
-      return { ...t, signals, visible, first: visible[0] as Signal | undefined }
+      const signals = (bySymbol.get(t.symbol) ?? []).sort(
+        (a, b) => urgency(a.status) - urgency(b.status) || a.priority.localeCompare(b.priority),
+      )
+      const first: Signal | undefined = signals[0]
+      return { ...t, signals, first, label: watchLabel(first?.status ?? '未设置') }
     })
-  const rows = units
-    .filter((t) => t.first || (!priority && !t.signals.length && ['全部', '未设置'].includes(filter)))
+    .filter((t) => !priority || t.first)
     .sort(
       (a, b) =>
-        order.indexOf(a.first?.status ?? '已暂停') - order.indexOf(b.first?.status ?? '已暂停') ||
+        urgency(a.label) - urgency(b.label) ||
         (a.first?.priority ?? '').localeCompare(b.first?.priority ?? '') ||
         a.symbol.localeCompare(b.symbol),
     )
-  const tabs = ['全部', '已触发', '待复核', '未触发', '已暂停', ...(!priority && !flat ? ['未设置'] : [])]
+  const signals = units.flatMap((t) => t.signals)
+  const counts = new Map<string, number>()
+  const labels = flat ? signals.map((s) => watchLabel(s.status)) : units.map((t) => t.label)
+  counts.set('全部', labels.length)
+  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1)
+  const tabs = [
+    '全部',
+    ...order.filter((x) => x === filter || counts.has(x) || !['已暂停', '未设置'].includes(x)),
+  ]
+  const rows = units.filter((t) => filter === '全部' || filter === t.label)
   return (
     <div className="card watch-queue">
       <div className="watch-filter">
@@ -142,40 +145,21 @@ export function WatchQueue({
       <div className="watch-tabs">
         {tabs.map((x) => (
           <button key={x} aria-pressed={filter === x} onClick={() => setFilter(x)}>
-            {x}{' '}
-            <b>
-              {flat
-                ? units
-                    .flatMap((t) => t.signals)
-                    .filter(
-                      (s) =>
-                        x === '全部' ||
-                        (x === '待复核' ? ['已到期', '待核实'].includes(s.status) : s.status === x),
-                    ).length
-                : units.filter((t) =>
-                    x === '全部'
-                      ? !priority || t.signals.length
-                      : x === '未设置'
-                        ? !t.signals.length
-                        : t.signals.some((s) =>
-                            x === '待复核' ? ['已到期', '待核实'].includes(s.status) : s.status === x,
-                          ),
-                  ).length}
-            </b>
+            {x} <b>{counts.get(x) ?? 0}</b>
           </button>
         ))}
       </div>
       <div className="watch-legend">
         <small>
-          {flat ? '按条件计数 · 仅处理勾选的条件，暂停会保留历史' : '按标的计数 · 每只显示最优先的一项'} ·
+          {flat ? '按条件计数 · 仅处理勾选的条件，暂停会保留历史' : '每只只计一次，已触发优先'} ·
           待复核包含到期和证据不足
         </small>
-        <small>仅跟踪终审标的</small>
+        <small>仅跟踪最终列表</small>
       </div>
       {flat ? (
         <Table<Signal>
           compact
-          rows={rows.flatMap((t) => t.visible)}
+          rows={signals.filter((s) => filter === '全部' || watchLabel(s.status) === filter)}
           open={watch}
           scope={data.revision}
           rowKey={(r) => r.symbol + ' / ' + r.sentinel_id}
@@ -195,7 +179,7 @@ export function WatchQueue({
             {
               label: '删除条件',
               danger: true,
-              confirm: (rs) => '永久删除 ' + rs.length + ' 条观察条件及其历史？终审阶段保持不变。',
+              confirm: (rs) => '永久删除 ' + rs.length + ' 条观察条件及其历史？标的仍在最终列表。',
               run: (rs) => change(rs, 'remove'),
             },
           ]}
@@ -224,10 +208,11 @@ export function WatchQueue({
               (r) => (
                 <>
                   <Badge status={r.status} />
-                  {r.status === '待核实' && r.issue && <small className="company">{r.issue}</small>}
+                  {reviewReason(r) && <small className="company">{reviewReason(r)}</small>}
+                  {r.previousHit && !r.breached && <small className="company">上次已触发</small>}
                 </>
               ),
-              (r) => r.status,
+              (r) => urgency(r.status),
             ],
             ['上次读数', (r) => (r.current == null ? '—' : r.current + r.unit)],
             ['复核日', (r) => r.due || '—', (r) => r.due],
@@ -236,7 +221,7 @@ export function WatchQueue({
       ) : (
         <>
           {' '}
-          {rows.map(({ symbol, name, first: s, signals, visible }) => (
+          {rows.map(({ symbol, name, first: s, signals }) => (
             <button key={symbol} className="watch-unit" onClick={() => watch(symbol)}>
               <span>
                 <b>{symbol}</b>
@@ -250,9 +235,7 @@ export function WatchQueue({
                       {s.current != null
                         ? (s.source === '原快照' ? '历史快照 ' : '上次读数 ') + s.current + s.unit + ' · '
                         : ''}
-                      {s.status === '待核实' && s.issue
-                        ? s.issue
-                        : s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
+                      {reviewReason(s) || s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
                       {s.previousHit && !s.breached ? ' · 上次已触发' : ''}
                     </small>
                   </>
@@ -262,13 +245,7 @@ export function WatchQueue({
               </span>
               <span>
                 <Badge status={s?.status ?? '未设置'} />
-                <small>
-                  {s
-                    ? filter === '全部'
-                      ? signals.length + ' 项观察'
-                      : visible.length + ' 项匹配'
-                    : '开始设置'}
-                </small>
+                <small>{s ? signals.length + ' 项观察' : '开始设置'}</small>
               </span>
               <ChevronRight />
             </button>
@@ -823,8 +800,7 @@ export function WatchDialog({
             {[...data.entries]
               .sort(
                 (a, b) =>
-                  order.indexOf(a.status) - order.indexOf(b.status) ||
-                  a.rule.priority.localeCompare(b.rule.priority),
+                  urgency(a.status) - urgency(b.status) || a.rule.priority.localeCompare(b.rule.priority),
               )
               .map((e) => (
                 <div key={e.id} className="watch-line">
@@ -856,6 +832,7 @@ export function WatchDialog({
                       </b>
                     )}
                     <small>
+                      {e.status === '已到期' && '已到期 · '}
                       {e.valid?.source === '原快照' ? '历史快照 · ' : ''}
                       {e.valid?.date || '暂无有效读数'} ·{' '}
                       {e.rule.auto_metric ? (data.managed ? '自动巡检' : '随数据刷新') : '手动 AI'} ·{' '}

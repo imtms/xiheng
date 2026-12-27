@@ -73,7 +73,7 @@ export function decide({
   const ready = !veto.length && !gaps.length
   const p0 = signals.filter((s) => s.priority === 'P0')
   if (final) {
-    if (p0.some((s) => s.breached)) veto.push('P0 已触发')
+    if (p0.some((s) => s.breached)) veto.unshift('P0 已触发')
     else if (p0.some((s) => s.previousHit && s.status !== '未触发')) holds.push('P0 上次触发尚未排除')
     else if (!p0.some((s) => s.status !== '已暂停')) holds.push('未启用 P0 条件')
     else if (p0.some((s) => s.status === '待核实' || s.status === '已到期')) holds.push('P0 缺少有效结论')
@@ -96,19 +96,15 @@ export function decide({
         ? 'VETO'
         : 'WATCHLIST'
   const actionable = gate === 'GATE_1_STARTER' || gate === 'GATE_2_ADD_CORE'
-  const label = veto.length
-    ? '暂停判断'
-    : gaps.length
-      ? !e && !preset
-        ? '待 AI 分析'
-        : '待补数据'
-      : !final
-        ? '可确认跟踪'
-        : holds.length
-          ? '待复核'
-          : actionable
-            ? '价格达标'
-            : '等待价格'
+  const label = !final
+    ? ready
+      ? '待确认'
+      : '待复核'
+    : reasons.length
+      ? '待复核'
+      : actionable
+        ? '价格达标'
+        : '等待价格'
   const hint =
     reasons[0] ||
     (!final
@@ -118,6 +114,8 @@ export function decide({
         : '两套口径均需满足估值门槛且基准隐含 IRR > ' + threshold + '%')
   return {
     label,
+    needsAI: !e && !preset,
+    missingData: !!gaps.length && !!(e || preset),
     ready,
     actionable,
     hint,

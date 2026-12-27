@@ -32,7 +32,7 @@ function Valuation({ v, original }: { v: Evaluation; original: Evaluation }) {
     <>
       <div className="between">
         <h2>三情景估值 · {v.currency}</h2>
-        <span className="badge">模型试算 · {v.draft_verdict || gateNames[v.gate_status]}</span>
+        <small>模型试算 · {v.draft_verdict || gateNames[v.gate_status]}</small>
       </div>
       <div className="scenario">
         {series.map((x, i) => (
@@ -258,7 +258,7 @@ export function Research({
       return
     if (
       status === 'verified' &&
-      !confirm('确认已核验财报、护城河与风险假设？将以真实行情保存，纳入终审监控并启用未暂停的观察条件。')
+      !confirm('确认已核验财报、护城河与风险假设？将以真实行情保存，纳入最终列表并启用未暂停的观察条件。')
     )
       return
     setBusy(true)
@@ -293,7 +293,7 @@ export function Research({
       id="target-dialog"
       title={
         <>
-          {t.symbol} · {t.name} <span className="badge">{verified ? '终审' : '候选'}</span>
+          {t.symbol} · {t.name} <small> · {verified ? '最终列表' : '候选研究'}</small>
         </>
       }
       close={dismiss}
@@ -313,7 +313,15 @@ export function Research({
       <div className="workbench">
         <section id="editor" ref={editor}>
           <div className="callout workflow-note">
-            <b>{d.decision.label} · 已保存数据</b>
+            <b className={d.decision.gate === 'VETO' ? 'negative' : ''}>
+              {d.decision.label}
+              {d.decision.gate === 'VETO'
+                ? ' · 否决'
+                : d.decision.actionable
+                  ? ' · ' + gateNames[d.decision.gate]
+                  : ''}{' '}
+              · 已保存数据
+            </b>
             <p>{d.decision.reasons.join('；') || d.decision.hint}</p>
             {d.decision.reviewNote && <p>{d.decision.reviewNote}</p>}
             <small>
@@ -350,7 +358,7 @@ export function Research({
           {quote.historical && (
             <p className="callout watch">
               历史价格 · {priceDay(quote.as_of) || '日期未知'}。
-              {verified ? '请刷新行情后再保存终审。' : '请保存草稿并刷新行情后再转入终审。'}
+              {verified ? '请刷新行情后再保存。' : '请保存草稿并刷新行情后再纳入最终列表。'}
             </p>
           )}
           {step === 0 ? (
@@ -453,7 +461,7 @@ export function Research({
                   </span>
                 </button>
               ) : (
-                <small>转入终审后才开始跟踪证伪。</small>
+                <small>纳入最终列表后才开始跟踪证伪。</small>
               )}
               {t.analyst_memo && <p className="callout positive">{t.analyst_memo}</p>}
               {t.analysis_notes.length > 0 && (
@@ -639,7 +647,7 @@ export function Research({
                 </article>
               ))}
               <p>
-                请复核常态盈利、资本开支、股本、负债、竞争优势及可能推翻投资假设的事实。只有终审记录参与因子护栏和通知。
+                请复核常态盈利、资本开支、股本、负债、竞争优势及可能推翻投资假设的事实。只有最终列表中的标的参与因子护栏和通知。
               </p>
             </>
           )}

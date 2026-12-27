@@ -91,7 +91,7 @@ function Notifications({ close }: { close: () => void }) {
     <Modal close={close} id="bark-dialog" title="Bark 通知">
       <section>
         <p>{!data ? '加载中…' : data.configured ? data.target : '未配置 BARK_WEBHOOK_URL，可预览通知内容。'}</p>
-        <small>以下为终审全量预览。自动去重仅在运行通知命令时生效。</small>
+        <small>以下为最终列表的通知预览。自动去重仅在运行通知命令时生效。</small>
         {data?.alerts.map((a) => (
           <article key={a.title}>
             <b>{a.title}</b>
