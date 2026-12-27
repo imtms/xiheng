@@ -47,6 +47,10 @@ const findingSchema = z.object({
   hit: z.boolean().nullable(),
   note: z.string(),
   url: z.string(),
+  issue: z.string().optional(),
+  model: z.string().optional(),
+  published: z.string().optional(),
+  expires: z.string().optional(),
 })
 export type Finding = z.infer<typeof findingSchema>
 const entrySchema = z.object({
@@ -114,11 +118,23 @@ export function entriesFor(t: Target, book?: Book): Entry[] {
     })
   )
 }
+// Older checks all shared one failure prefix. Keep stored history intact.
+export function findingText(f: Finding) {
+  const legacy = '缺少可核验的同口径新证据。'
+  if (f.source !== 'AI' || f.hit !== null || !f.note.startsWith(legacy)) return { issue: f.issue, note: f.note }
+  const note = f.note.slice(legacy.length)
+  if (note === '请检查来源、日期和单位。')
+    return { issue: '旧版校验未通过', note: '未保存具体原因，下次复核会列明未通过的项目。' }
+  return { issue: /超.{0,12}天.{0,3}窗口/.test(note) ? '旧版披露时限限制' : '上次复核未下结论', note }
+}
+
 export function observation(e: Entry) {
   const last = e.history[0]
   const valid = e.history.find((f) => f.hit !== null)
   const interval = priceMetric(e.rule) && last?.source === '行情' ? 1 : e.rule.days
-  const due = last && validDay(last.checked.slice(0, 10)) ? plusDays(last.checked.slice(0, 10), interval) : ''
+  const scheduled =
+    last && validDay(last.checked.slice(0, 10)) ? plusDays(last.checked.slice(0, 10), interval) : ''
+  const due = last?.expires && last.expires < scheduled ? last.expires : scheduled
   const status = e.paused
     ? '已暂停'
     : !last || last.hit === null || !due
@@ -153,6 +169,7 @@ export function sentinels(t: Target, book?: Book) {
       current: valid?.value ?? null,
       asOf: valid?.date,
       previousHit: valid?.hit,
+      issue: last?.hit === null ? findingText(last).issue : undefined,
       source: last?.source,
       condition: condition(e.rule),
       breached: status === '已触发',
@@ -172,6 +189,9 @@ export function record(e: Entry, f: Finding) {
     last.value === f.value &&
     last.hit === f.hit &&
     last.note === f.note &&
+    last.model === f.model &&
+    last.issue === f.issue &&
+    last.published === f.published &&
     last.url === f.url
   )
     e.history.shift()

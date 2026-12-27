@@ -4,6 +4,7 @@ import type { Monitor } from '../screener/portfolio.js'
 import {
   comparisons,
   condition,
+  findingText,
   levels,
   metrics,
   metricNotes,
@@ -218,7 +219,16 @@ export function WatchQueue({
               ),
               (r) => r.priority,
             ],
-            ['状态', (r) => <Badge status={r.status} />, (r) => r.status],
+            [
+              '状态',
+              (r) => (
+                <>
+                  <Badge status={r.status} />
+                  {r.status === '待核实' && r.issue && <small className="company">{r.issue}</small>}
+                </>
+              ),
+              (r) => r.status,
+            ],
             ['上次读数', (r) => (r.current == null ? '—' : r.current + r.unit)],
             ['复核日', (r) => r.due || '—', (r) => r.due],
           ]}
@@ -240,7 +250,9 @@ export function WatchQueue({
                       {s.current != null
                         ? (s.source === '原快照' ? '历史快照 ' : '上次读数 ') + s.current + s.unit + ' · '
                         : ''}
-                      {s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
+                      {s.status === '待核实' && s.issue
+                        ? s.issue
+                        : s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
                       {s.previousHit && !s.breached ? ' · 上次已触发' : ''}
                     </small>
                   </>
@@ -436,6 +448,26 @@ function Source({ url }: { url: string }) {
     </a>
   ) : null
 }
+function EvidenceNote({ finding: f }: { finding: Finding }) {
+  const { issue, note } = findingText(f)
+  return (
+    <>
+      {issue && <b>{issue}</b>}
+      {!!note && note !== issue && <p>{note}</p>}
+      {f.source === 'AI' && (f.model || f.published) && (
+        <small>
+          {[
+            f.model,
+            f.date && (f.hit === null ? '检索数据期 ' : '数据期 ') + f.date,
+            f.published && '披露 ' + f.published,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </small>
+      )}
+    </>
+  )
+}
 function History({ finding: f, unit }: { finding: Finding; unit: string }) {
   return (
     <div className="watch-history">
@@ -448,10 +480,8 @@ function History({ finding: f, unit }: { finding: Finding; unit: string }) {
         </b>
         <Source url={f.url} />
       </div>
-      <p>
-        {f.date && '数据期 ' + f.date + ' · '}
-        {f.note}
-      </p>
+      {f.date && !f.model && <small>数据期 {f.date}</small>}
+      <EvidenceNote finding={f} />
     </div>
   )
 }
@@ -552,7 +582,9 @@ export function WatchDialog({
         (suggest
           ? '生成一批新建议，替换当前未保存的建议，已跟踪的条件保持不变。'
           : '联网复核 ' + ids.length + ' 条观察并保存证据。') +
-          '将向 AI 服务发送该标的及观察条件，可能产生费用。继续？',
+          '将向 ' +
+          data.model +
+          ' 发送该标的、条件及来源线索，可能产生费用。继续？',
       )
     )
       return
@@ -730,7 +762,10 @@ export function WatchDialog({
             {shown ? (
               <small>{data.suggested && data.suggested + ' · '}勾选后加入观察，可先调整级别和阈值。</small>
             ) : (
-              <small>自动指标由后台巡检。其他条件到期提示复核，AI 仅在确认后联网，可能产生费用。</small>
+              <small>
+                复核间隔决定下次检查时间。定期数据采用最新适用披露，数据期最长 185 天。{data.model}{' '}
+                仅在确认后联网，可能产生费用。
+              </small>
             )}
           </>
         )}
@@ -822,12 +857,16 @@ export function WatchDialog({
                     )}
                     <small>
                       {e.valid?.source === '原快照' ? '历史快照 · ' : ''}
-                      {e.valid?.date || '暂无数据期'} ·{' '}
+                      {e.valid?.date || '暂无有效读数'} ·{' '}
                       {e.rule.auto_metric ? (data.managed ? '自动巡检' : '随数据刷新') : '手动 AI'} ·{' '}
                       {e.due && !e.paused ? '复核日 ' + e.due : '每 ' + e.rule.days + ' 天'}
                     </small>
                   </div>
-                  {e.last && (e.last.source === 'AI' || e.last.hit === null) && <p>{e.last.note}</p>}
+                  {e.last && (e.last.source === 'AI' || e.last.hit === null) && (
+                    <div>
+                      <EvidenceNote finding={e.last} />
+                    </div>
+                  )}
                   {e.last?.url && <Source url={e.last.url} />}
                   {e.status === '已触发' && <p className="negative">{e.rule.action}</p>}
                   <details>

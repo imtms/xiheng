@@ -72,7 +72,7 @@ try {
   assert.ok(ready, 'Bundled server did not become ready')
   const health = await (await fetch(`${base}/api/health`)).json()
   assert.equal(health.ok, true)
-  assert.equal(health.analysisModel, 'gpt-6.2-sol')
+  assert.equal(health.analysisModel, 'gpt-6.3-astra')
   assert.equal(health.publishedTargets, 1)
   const screener = async (path: string) => (await fetch(base + '/api/screener/' + path)).json()
   const listing = (await screener('reports')).targets[0]

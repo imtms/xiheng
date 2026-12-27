@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { autoMetric, now, operator, priority, type Target } from './model.js'
 import { commit, Conflict, find, load } from './service.js'
 import { context } from './reports.js'
+import { analysisModel } from '../lib/analysis-config.js'
 import { runWatchAnalysis } from '../services/analyzer.js'
 import {
   compare,
@@ -12,6 +13,7 @@ import {
   entriesFor,
   observation,
   plusDays,
+  priceMetric,
   record,
   ruleSchema,
   today,
@@ -75,6 +77,7 @@ export function watchView(symbol: string) {
     entries: entries.map((e) => ({ ...e, ...observation(e) })),
     job: jobs.get(t.symbol),
     configured: !!process.env.OPENAI_API_KEY,
+    model: analysisModel,
   }
 }
 export type WatchView = ReturnType<typeof watchView>
@@ -188,7 +191,7 @@ const suggestionSchema = z.object({
     }),
   ),
 })
-const checkSchema = z.object({
+export const checkSchema = z.object({
   results: z.array(
     z.object({
       id: z.string(),
@@ -197,6 +200,15 @@ const checkSchema = z.object({
       unit: z.string(),
       value: z.number().nullable(),
       verdict: z.enum(['hit', 'clear', 'unknown']),
+      evidence: z.enum([
+        'latest_period',
+        'current',
+        'event',
+        'not_due',
+        'not_disclosed',
+        'mismatch',
+        'incomplete',
+      ]),
       note: z.string(),
       url: z.string(),
     }),
@@ -205,6 +217,40 @@ const checkSchema = z.object({
 function cited(url: string, urls: Set<string>) {
   return urls.has(url) && url.length <= 2048 && /^https?:\/\//i.test(url) && URL.canParse(url)
 }
+type Check = z.infer<typeof checkSchema>['results'][number]
+
+function checkIssue(e: Entry, r: Check, urls: Set<string>, maxAge: number) {
+  switch (r.evidence) {
+    case 'not_due':
+      return '观察期未到'
+    case 'not_disclosed':
+      return '尚未披露'
+    case 'mismatch':
+      return '披露口径不符'
+    case 'incomplete':
+      return '证据不完整'
+  }
+  if (r.verdict === 'unknown') return '无法确认结论'
+  if (!r.note.trim()) return '缺少核验依据'
+  if (!cited(r.url, urls)) return '来源未在本次检索中核实'
+  if (!validDay(r.date)) return '数据期缺失、无效或晚于今天'
+  if (!validDay(r.published)) return '披露日期缺失、无效或晚于今天'
+  if (r.date > r.published) return '数据期晚于披露日期'
+  if (r.date < plusDays(today(), -maxAge)) return '数据期距今超过 ' + maxAge + ' 天'
+  const prior = observation(e).valid
+  if (prior?.date && prior.source !== '原快照') {
+    if (r.date < prior.date) return '早于上次有效数据期'
+    if (r.date === prior.date && prior.published && r.published < prior.published) return '同一期已有更新披露'
+  }
+  if (e.rule.kind === 'event')
+    return r.evidence !== 'event' || r.value !== null ? '事件缺少明确的事件证据' : undefined
+  if (r.evidence === 'event') return '数值条件不能按事件判断'
+  if (priceMetric(e.rule) && r.evidence !== 'current') return '估值倍数缺少最新行情'
+  if (r.unit.trim() !== e.rule.unit)
+    return '单位不符，要求 ' + (e.rule.unit || '无单位') + '，返回 ' + (r.unit.trim().slice(0, 40) || '无单位')
+  if (typeof r.value !== 'number' || !Number.isFinite(r.value)) return '缺少可比较的实际数值'
+}
+
 export function applyChecks(
   entries: Entry[],
   results: z.infer<typeof checkSchema>['results'],
@@ -213,39 +259,44 @@ export function applyChecks(
   let missing = 0
   for (const e of entries) {
     const matches = results.filter((x) => x.id === e.id)
-    const r = matches[0],
-      prior = observation(e).valid
+    const r = matches.length === 1 ? matches[0] : undefined
+    const maxAge = r?.evidence === 'current' ? 7 : 185
+    const issue = r ? checkIssue(e, r, urls, maxAge) : matches.length ? '模型重复返回该条件' : '模型遗漏该条件'
+    if (issue) missing++
+    const supported = r && !issue
     const event = e.rule.kind === 'event'
-    const supported =
-      matches.length === 1 &&
-      r.verdict !== 'unknown' &&
-      !!r.note.trim() &&
-      cited(r.url, urls) &&
-      validDay(r.date) &&
-      validDay(r.published) &&
-      r.date <= r.published &&
-      r.published >= plusDays(today(), -e.rule.days) &&
-      r.date >= plusDays(today(), -185) &&
-      (!prior?.date || prior.source === '原快照' || r.date >= prior.date) &&
-      (event
-        ? r.value === null
-        : r.unit.trim() === e.rule.unit && typeof r.value === 'number' && Number.isFinite(r.value))
-    if (!supported) missing++
     record(e, {
       checked: now(),
       source: 'AI',
-      date: supported ? r.date : '',
-      url: matches.length === 1 && cited(r.url, urls) ? r.url : '',
+      model: analysisModel,
+      issue,
+      date: r && validDay(r.date) ? r.date : '',
+      published: r && validDay(r.published) ? r.published : undefined,
+      expires: supported ? plusDays(r.date, maxAge + 1) : undefined,
+      url: r && cited(r.url, urls) ? r.url : '',
       value: supported && !event ? r.value : null,
       hit: !supported ? null : event ? r.verdict === 'hit' : compare(e.rule, r.value!),
-      note: supported
-        ? r.note.slice(0, 500) + ' · 披露 ' + r.published
-        : '缺少可核验的同口径新证据。' +
-          (matches.length === 1 && r.verdict === 'unknown' ? r.note.slice(0, 300) : '请检查来源、日期和单位。'),
+      note: r?.note.trim().slice(0, 500) || issue || '',
     })
   }
   return missing
 }
+export function reviewPrompt(selected: Entry[]) {
+  const rules = selected.map(({ id, rule, basis, history }) => ({
+    id,
+    ...rule,
+    sourceHint: basis || history.find((h) => h.url)?.url || '',
+    priorPeriod: history.find((h) => h.hit !== null)?.date || '',
+  }))
+  return `逐项联网复核。每个 id 仅返回一次。days 只表示下次检查间隔，不限制披露日期。sourceHint 和旧记录只作检索线索，必须检查有无更新或更正公告，url 填本次检索实际返回的一手来源完整链接。
+date 是数据期末或事件日，published 是实际披露日期，均为 YYYY-MM-DD，禁止用今天冒充披露日期。note 简述具体事实、取值依据或缺口，不嵌入链接。
+evidence 按下列口径填写：
+latest_period 仅用于截至今天已核实为最新适用期的定期报告或周期性经营数据。包括最新季度或半年度数据，即使公告早于 days 天前仍可用。数据期末须在 ${plusDays(today(), -185)} 或之后。明确指定年份、季度或其他时段时，禁止拿别的期间替代。
+current 用于行情、估值倍数或高频数据，须为最新可得且数据期距今不超过 7 天。event 仅用于有直接证据支持已发生或明确排除的事件，value=null，未查到公告不能判 clear。
+number 必须给出同口径、同期间、同币种的实际数值，按规则原单位返回，百分比用百分点数。可据同一报告中的完整数据计算并在 note 给出算式。不得用预测、区间中点、定性描述或单期值代替指定的多期条件。仅按条件判断 hit 或 clear，后台独立比较阈值。
+观察时点未到、尚未披露、口径不符、数据或证据不完整时，evidence 分别填 not_due、not_disclosed、mismatch、incomplete，verdict 必须为 unknown，value=null，缺失日期及来源留空，说明还缺什么、何时再查。\n${JSON.stringify(rules)}`
+}
+
 async function analyze(t: Target, request: Request, entries: Entry[]) {
   const base = `截至北京时间 ${today()}，核查 ${t.symbol} ${t.name}（${t.market}，${t.currency}）。自动指标口径 ${JSON.stringify(metricNotes)}。仅选适用市场和口径。`
   if (request.action === 'suggest') {
@@ -255,7 +306,7 @@ async function analyze(t: Target, request: Request, entries: Entry[]) {
       .map((r) => [r.title, r.conclusion, r.risk])
     const input =
       base +
-      `围绕该公司核心盈利假设和竞争优势，提出 6 条可独立跟踪、可证伪且互不重复的观察建议，覆盖 P0 核心假设失效、P1 经营预警、P2 趋势观察。优先业务指标和领先信号。每条 thesis 说明假设和阈值依据，action 写触发后要核对的问题，days 为复核间隔整数 7-180 天，url 为公开证据。number 的 name 写清指标、范围与期间，unit 写明单位与币种，百分比用 % 和百分点数。event 的 name 必须给出能判定的事件和时限，op=gt, threshold=0,unit 留空。尽量包含可自动读取的指标。auto_metric 仅当公司整体指标名称和单位与字典完全一致时填写对应键，其他情况填 null。禁止把分部、特殊口径或事件绑定自动值。字典：${JSON.stringify(metrics)}。避开已有条件。研究背景：${JSON.stringify({ sector: t.sector, business: t.business_type, factor: t.real_factor, evidence, existing: entries.map((e) => condition(e.rule)) })}`
+      `围绕该公司核心盈利假设和竞争优势，提出 6 条可独立跟踪、可证伪且互不重复的观察建议，覆盖 P0 核心假设失效、P1 经营预警、P2 趋势观察。优先业务指标和领先信号。每条 thesis 说明假设和阈值依据，action 写触发后要核对的问题，days 为复核间隔整数 7-180 天，与披露时限独立。优先选择已有可核实基期、后续可重复取得的数据，避免只有预测、定性区间或尚在远期的条件。url 为公开证据。number 的 name 写清指标、范围与期间，unit 写明单位与币种，百分比用 % 和百分点数。event 的 name 必须给出能判定的事件和时限，op=gt, threshold=0,unit 留空。尽量包含可自动读取的指标。auto_metric 仅当公司整体指标名称和单位与字典完全一致时填写对应键，其他情况填 null。禁止把分部、特殊口径或事件绑定自动值。字典：${JSON.stringify(metrics)}。避开已有条件。研究背景：${JSON.stringify({ sector: t.sector, business: t.business_type, factor: t.real_factor, evidence, existing: entries.map((e) => condition(e.rule)) })}`
     const { data, urls } = await runWatchAnalysis(suggestionSchema, 'watch_suggestions', input)
     const seen = new Set(entries.map((e) => key(e.rule)))
     const ideas: Book['ideas'] = []
@@ -280,9 +331,7 @@ async function analyze(t: Target, request: Request, entries: Entry[]) {
     return '新增 ' + ideas.length + ' 条建议，勾选保存后生效。'
   }
   const selected = entries.filter((e) => request.ids.includes(e.id))
-  const input =
-    base +
-    `逐项联网复核下列条件，按原 id 每项仅返回一次。仅接受确有披露的一手资料，url 必须与检索结果完全相同。date 是指标期末或事件日期，published 是证据披露日期，均为 YYYY-MM-DD。必须是最近 days 天内披露且适用最新期间。number 只填同一口径、期间、币种和单位的实际数值（% 用百分点数），event 填 null 并判断 hit 或 clear。note 简述可核对事实和口径，不重复判定。无最新披露、仅估算、口径不符或没有找到事件，均不能推断未触发，verdict 必须为 unknown 并说明缺口。${JSON.stringify(selected.map(({ id, rule }) => ({ id, ...rule })))}`
+  const input = base + reviewPrompt(selected)
   const { data, urls } = await runWatchAnalysis(checkSchema, 'watch_review', input)
   const next = requireLatest(t.symbol, request.version)
   const missing = applyChecks(

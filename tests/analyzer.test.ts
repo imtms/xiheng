@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { afterAll, afterEach, describe, mock, spyOn, test } from 'bun:test'
-import { analyzeRiskModule, analyzeSymbol } from '../src/services/analyzer.js'
+import { analyzeRiskModule, analyzeSymbol, runWatchAnalysis } from '../src/services/analyzer.js'
+import { checkSchema } from '../src/screener/watch-service.js'
 
 const sourceUrl = 'https://www.siemens-energy.com/global/en/home/investor-relations.html'
 const research = (id: string) => ({
@@ -160,6 +161,7 @@ interface RequestBody {
   max_output_tokens: number
   model: string
   reasoning: { effort: string }
+  tool_choice?: string
   stream?: boolean
   input?: string
 }
@@ -222,7 +224,7 @@ describe('structured analysis responses', () => {
     return calls
   }
 
-  test('completes five streaming modules (parallel scenario valuation + strict DCF) with gpt-6.2-sol', async () => {
+  test('completes five streaming modules (parallel scenario valuation + strict DCF) with gpt-6.3-astra', async () => {
     const calls = setup((body) => complete(body.text.format.name))
     const result = await analyzeSymbol('ENR.DE')
     assert.equal(result.analysis.company.symbol, 'ENR.DE')
@@ -242,11 +244,23 @@ describe('structured analysis responses', () => {
 
     assert.equal(calls.size, 5)
     for (const [request] of calls.values()) {
-      assert.equal(request.model, 'gpt-6.2-sol')
+      assert.equal(request.model, 'gpt-6.3-astra')
       assert.equal(request.reasoning.effort, 'xhigh')
       assert.equal(request.max_output_tokens, 25000)
       assert.equal(request.stream, true)
     }
+  })
+
+  test('watch reviews request the configured model, required web search and evidence type', async () => {
+    parts.watch_review = { results: [{ id: '1', evidence: 'not_due', verdict: 'unknown',
+      value: null, note: '观察期未到', unit: '', url: '', date: '', published: '' }] }
+    const calls = setup(body => complete(body.text.format.name))
+    const response = await runWatchAnalysis(checkSchema, 'watch_review', 'sample')
+    const request = calls.get('watch_review')![0]
+    assert.equal(request.model, 'gpt-6.3-astra')
+    assert.equal(request.tool_choice, 'required')
+    assert.equal(response.data.results[0].evidence, 'not_due')
+    assert.ok(response.urls.has(sourceUrl))
   })
 
   test('only retries the truncated module with a larger budget', async () => {
