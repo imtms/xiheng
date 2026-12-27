@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { autoMetric, now, operator, priority, type Sentinel, type Target } from './model.js'
+import type { Evidence } from './workflow.js'
+import { autoMetric, now, operator, priority, symbolKey, type Sentinel, type Target } from './model.js'
 
 export const comparisons = { lt: '<', lte: '≤', gt: '>', gte: '≥' }
 export const metrics = {
@@ -51,6 +52,7 @@ const findingSchema = z.object({
   model: z.string().optional(),
   published: z.string().optional(),
   expires: z.string().optional(),
+  nextCheck: z.iso.date().optional(),
 })
 export type Finding = z.infer<typeof findingSchema>
 const entrySchema = z.object({
@@ -128,28 +130,99 @@ export function findingText(f: Finding) {
   return { issue: /超.{0,12}天.{0,3}窗口/.test(note) ? '旧版披露时限限制' : '上次复核未下结论', note }
 }
 
-export function observation(e: Entry) {
+// A scheduling result may defer a check, but cannot repair an intervening evidence failure.
+const waiting = (f: Finding) => f.source === 'AI' && f.hit === null && f.issue === '观察期未到'
+
+function priorReading(e: Entry, f: Finding, t?: Target, report?: Evidence): Finding | undefined {
+  const checked = f.checked.slice(0, 10)
+  if (!validDay(checked) || !validDay(f.date) || f.date > checked) return
+  if (e.rule.kind === 'number' && (f.value == null || compare(e.rule, f.value) !== f.hit)) return
+  if (f.source !== '原快照') return f
+  // A legacy snapshot is dated by the report, not the underlying KPI. Require an exact
+  // match to the linked report and an explicit baseline before using its original period.
+  const day = report?.baselineDates?.[e.id]
+  const native = report?.native
+  const k = native?.sentinels.find((s) => s.id === e.id)
+  if (
+    !t?.report_symbol ||
+    !native ||
+    symbolKey(t.report_symbol) !== native.symbol ||
+    t.symbol !== native.symbol ||
+    !day ||
+    !validDay(day) ||
+    day > checked ||
+    day !== report?.financialDate ||
+    native.report_date !== checked ||
+    t.report_date !== checked ||
+    !k ||
+    e.rule.kind !== 'number' ||
+    k.current !== f.value ||
+    k.name !== e.rule.name ||
+    k.threshold !== e.rule.threshold ||
+    k.unit !== e.rule.unit ||
+    k.op !== e.rule.op
+  )
+    return
+  return { ...f, date: day }
+}
+
+export function observation(e: Entry, t?: Target, report?: Evidence) {
   const last = e.history[0]
   const valid = e.history.find((f) => f.hit !== null)
-  const interval = priceMetric(e.rule) && last?.source === '行情' ? 1 : e.rule.days
-  const scheduled =
-    last && validDay(last.checked.slice(0, 10)) ? plusDays(last.checked.slice(0, 10), interval) : ''
-  const due = last?.expires && last.expires < scheduled ? last.expires : scheduled
+  const deferred = !!last && waiting(last)
+  const prior =
+    deferred && valid && e.history.find((f) => !waiting(f)) === valid
+      ? priorReading(e, valid, t, report)
+      : undefined
+  const basis = deferred ? prior : last
+  const checked = basis?.checked.slice(0, 10) ?? ''
+  const interval = priceMetric(e.rule) && basis?.source === '行情' ? 1 : e.rule.days
+  let due = checked && validDay(checked) ? plusDays(checked, interval) : ''
+  if (basis?.expires && basis.expires < due) due = basis.expires
+  if (prior) {
+    const hardLimit = plusDays(prior.date, priceMetric(e.rule) || prior.source === '行情' ? 8 : 186)
+    if (hardLimit < due) due = hardLimit
+    // Do not roll a deadline forward on repeated early checks.
+    for (const f of e.history) {
+      if (!waiting(f)) break
+      if (!validDay(f.checked.slice(0, 10)) || f.checked.slice(0, 10) < checked) due = ''
+      if (f.nextCheck && f.nextCheck < due) due = f.nextCheck
+    }
+  }
+  // A new financial period discovered after verification needs a new check, even
+  // before the scheduled date. A newer quote alone is not a new financial period.
+  const newer =
+    !!basis &&
+    basis.hit !== null &&
+    e.rule.kind === 'number' &&
+    !priceMetric(e.rule) &&
+    basis.source !== '行情' &&
+    [report?.financialDate, t?.forensic_summary?.report_end].some(
+      (d) => typeof d === 'string' && validDay(d) && d > basis.date && (deferred || d > checked),
+    )
   const status = e.paused
     ? '已暂停'
-    : !last || last.hit === null || !due
+    : !basis || basis.hit === null || !due || newer
       ? '待核实'
       : due <= today()
         ? '已到期'
-        : last.hit
+        : basis.hit
           ? '已触发'
           : '未触发'
-  return { status, due: status === '待核实' ? '' : due, valid, last }
+  const carried = deferred && (status === '未触发' || status === '已触发')
+  const issue = newer
+    ? '已有更新财报，需重新核验'
+    : deferred && !prior
+      ? '观察期未到，缺少可沿用的同口径结论'
+      : last?.hit === null
+        ? findingText(last).issue
+        : undefined
+  return { status, due: status === '待核实' ? '' : due, valid: prior ?? valid, last, carried, issue }
 }
-export function sentinels(t: Target, book?: Book) {
+export function sentinels(t: Target, book?: Book, report?: Evidence) {
   if (t.review_status !== 'verified') return []
   return entriesFor(t, book).map((e) => {
-    const { status, due, valid, last } = observation(e)
+    const { status, due, valid, last, carried, issue } = observation(e, t, report)
     const { name: metric, priority, op, threshold, unit, action, kind, auto_metric } = e.rule
     return {
       symbol: t.symbol,
@@ -169,8 +242,9 @@ export function sentinels(t: Target, book?: Book) {
       current: valid?.value ?? null,
       asOf: valid?.date,
       previousHit: valid?.hit,
-      issue: last?.hit === null ? findingText(last).issue : undefined,
-      source: last?.source,
+      issue,
+      carried,
+      source: carried ? valid?.source : last?.source,
       condition: condition(e.rule),
       breached: status === '已触发',
     }
@@ -191,12 +265,30 @@ export function record(e: Entry, f: Finding) {
     last.note === f.note &&
     last.model === f.model &&
     last.issue === f.issue &&
+    last.nextCheck === f.nextCheck &&
     last.published === f.published &&
     last.url === f.url
   )
     e.history.shift()
-  e.history = [f, ...e.history].slice(0, 20)
-  if (valid && !e.history.some((h) => h.hit !== null)) e.history[19] = valid
+  // Bound history without losing the last usable reading, an intervening failure,
+  // or the earliest outstanding deadline in a series of scheduling-only checks.
+  const history = [f, ...e.history]
+  const barrier = history.find((h) => !waiting(h))
+  const keep = new Set([barrier, f.hit === null ? valid : f])
+  if (waiting(f)) {
+    let earliest: Finding | undefined
+    for (const h of history) {
+      if (!waiting(h)) break
+      if (h.nextCheck && (!earliest?.nextCheck || h.nextCheck < earliest.nextCheck)) earliest = h
+    }
+    if (earliest) keep.add(earliest)
+  }
+  while (history.length > 20) {
+    let i = history.length - 1
+    while (keep.has(history[i])) i--
+    history.splice(i, 1)
+  }
+  e.history = history
 }
 
 export type MetricMap = Partial<Record<NonNullable<Sentinel['auto_metric']>, number | null>>

@@ -37,7 +37,7 @@ import {
 import { scan, technicalCheck, universe } from '../screener/market.js'
 import { save } from '../screener/storage.js'
 import { alerts, barkStatus, message, send } from '../screener/bark.js'
-import { reportCatalog } from '../screener/reports.js'
+import { reportCatalog, watchEvidence } from '../screener/reports.js'
 import { isReviewDue } from '../lib/review.js'
 import { listTasks } from '../services/tasks.js'
 
@@ -83,9 +83,17 @@ router.post('/watches/batch', (req, res) => {
     .parse(req.body)
   res.json(batchWatches(p.revision, p.action, p.items))
 })
-router.get('/watch/:symbol', (req, res) => res.json(watchView(req.params.symbol)))
-router.post('/watch/:symbol', (req, res) =>
-  res.json(changeWatch(req.params.symbol, changeSchema.parse(req.body))),
+router.get('/watch/:symbol', async (req, res) =>
+  res.json(watchView(req.params.symbol, await watchEvidence(req.params.symbol).catch(() => undefined))),
+)
+router.post('/watch/:symbol', async (req, res) =>
+  res.json(
+    changeWatch(
+      req.params.symbol,
+      changeSchema.parse(req.body),
+      await watchEvidence(req.params.symbol).catch(() => undefined),
+    ),
+  ),
 )
 router.post('/watch/:symbol/ai', (req, res) =>
   res.status(202).json(startWatch(req.params.symbol, requestSchema.parse(req.body))),

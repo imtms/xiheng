@@ -50,6 +50,7 @@ interface Report {
     unit: string
     trigger: string
     hypothesis: string
+    cadence?: string
   }[]
 }
 type Listing = Awaited<ReturnType<typeof readManifest>>['targets'][number]
@@ -116,6 +117,12 @@ function evidenceFor(listing: ReportListing, report: Report): Evidence {
     version: listing.valuationGeneratedAt,
     status: listing.status,
     financialDate: listing.financialDate ?? undefined,
+    baselineDates: Object.fromEntries(
+      (report.kpis ?? []).flatMap((k) => {
+        const day = /基线(?:为)?(?:截至)?\s*(\d{4}-\d{2}-\d{2})/.exec(k.cadence ?? '')?.[1]
+        return day ? [[listing.key + '-' + k.id, day]] : []
+      }),
+    ),
     due: isReviewDue(
       listing.nextReviewAt ?? createMigrationReviewSchedule(listing.valuationGeneratedAt).nextReviewAt,
     ),
@@ -172,6 +179,10 @@ export async function reportFor(symbol: string) {
   const report = await readAnalysis<Report>(listing.symbol)
   if (symbolKey(report.company.symbol) !== key) throw Error('报告代码与索引不一致')
   return { listing: summarize(listing, report), report }
+}
+export async function watchEvidence(symbol: string) {
+  const source = await reportFor(symbol)
+  return source ? evidenceFor(source.listing, source.report) : undefined
 }
 export async function context(symbol: string) {
   const source = await reportFor(symbol)

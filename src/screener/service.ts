@@ -25,16 +25,7 @@ import {
   type MonitorOptions,
   type State,
 } from './portfolio.js'
-import {
-  today,
-  validDay,
-  plusDays,
-  observeMetrics,
-  priceMetric,
-  sentinels,
-  observation,
-  type MetricMap,
-} from './watch.js'
+import { today, validDay, plusDays, observeMetrics, priceMetric, observation, type MetricMap } from './watch.js'
 import {
   ahPairs,
   financials,
@@ -231,7 +222,7 @@ export async function detail(symbol: string) {
     macro: state.macro,
     date,
     revision: state.revision,
-    sentinels: sentinels(target, state.watches?.[target.symbol]),
+    sentinels: view.observations.filter((s) => s.symbol === target.symbol),
     ...linked,
     decision,
     report_updated,
@@ -937,7 +928,7 @@ export async function refreshDueWatches() {
           !e.paused &&
           e.rule.auto_metric &&
           e.history[0]?.checked.slice(0, 10) !== today() &&
-          (priceMetric(e.rule) || ['待核实', '已到期'].includes(observation(e).status)),
+          (priceMetric(e.rule) || ['待核实', '已到期'].includes(observation(e, members.get(symbol)).status)),
       )
     )
       continue

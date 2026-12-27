@@ -11,6 +11,7 @@ export type Evidence = {
   uncertain: string[]
   native?: Target
   financialDate?: string
+  baselineDates?: Record<string, string>
   due?: boolean
 }
 type Input = {

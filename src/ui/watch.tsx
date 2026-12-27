@@ -28,6 +28,7 @@ function Badge({ status }: { status: string }) {
   return <span className={'badge ' + tone}>{label}</span>
 }
 function reviewReason(s: Signal) {
+  if (s.carried) return '沿用上期 · ' + s.due + ' 复核'
   return s.status === '已到期' ? '已到期' : s.status === '待核实' ? s.issue || '待核实' : ''
 }
 export function WatchQueue({
@@ -208,7 +209,9 @@ export function WatchQueue({
               (r) => (
                 <>
                   <Badge status={r.status} />
-                  {reviewReason(r) && <small className="company">{reviewReason(r)}</small>}
+                  {reviewReason(r) && (
+                    <small className="company">{r.carried ? '沿用上期' : reviewReason(r)}</small>
+                  )}
                   {r.previousHit && !r.breached && <small className="company">上次已触发</small>}
                 </>
               ),
@@ -453,7 +456,8 @@ function History({ finding: f, unit }: { finding: Finding; unit: string }) {
           {f.checked || '日期未知'} · {f.source}
         </small>
         <b>
-          {f.hit === null ? '待核实' : f.hit ? '已触发' : '未触发'} {f.value != null ? f.value + unit : ''}
+          {f.hit === null ? (f.issue === '观察期未到' ? '未到期' : '待核实') : f.hit ? '已触发' : '未触发'}{' '}
+          {f.value != null ? f.value + unit : ''}
         </b>
         <Source url={f.url} />
       </div>
@@ -487,7 +491,8 @@ export function WatchDialog({
   const running = !!data.job?.running,
     busy = saving || running
   const active = data.entries.filter((e) => !e.paused)
-  const ids = active.filter((e) => !selected.length || selected.includes(e.id)).map((e) => e.id)
+  const ids = active.filter((e) => (selected.length ? selected.includes(e.id) : !e.carried)).map((e) => e.id)
+  const skipped = selected.length ? 0 : active.length - ids.length
   const paused = selected.filter((id) => !ids.includes(id))
   function bulk(operation: 'pause' | 'resume' | 'remove', chosenIds: string[]) {
     const label = { pause: '暂停', resume: '恢复', remove: '删除' }[operation]
@@ -692,11 +697,12 @@ export function WatchDialog({
                     onClick={() => ai('check')}
                   >
                     <RefreshCw />
-                    AI 复核{selected.length ? '所选' : '全部'} · {ids.length}
+                    AI 复核{selected.length ? '所选' : skipped ? '其余' : '全部'} · {ids.length}
                   </button>
                 )
               )}
             </div>
+            {!shown && skipped > 0 && <small>已跳过 {skipped} 项沿用上期结论的观察。勾选后可提前复核。</small>}
             {shown && !!ideas.length && (
               <button
                 className="link"
@@ -821,29 +827,36 @@ export function WatchDialog({
                   <div className="inline watch-read">
                     {e.valid && (
                       <b>
-                        {e.last?.hit === null || ['已到期', '待核实'].includes(e.status)
-                          ? e.valid.hit
-                            ? '上次已触发'
-                            : '上次未触发'
-                          : e.rule.kind === 'event'
-                            ? '事件核实'
-                            : '读数'}{' '}
+                        {e.carried
+                          ? '沿用上期'
+                          : e.last?.hit === null || ['已到期', '待核实'].includes(e.status)
+                            ? e.valid.hit
+                              ? '上次已触发'
+                              : '上次未触发'
+                            : e.rule.kind === 'event'
+                              ? '事件核实'
+                              : '读数'}{' '}
                         {e.valid.value != null ? e.valid.value + e.rule.unit : ''}
                       </b>
                     )}
                     <small>
                       {e.status === '已到期' && '已到期 · '}
-                      {e.valid?.source === '原快照' ? '历史快照 · ' : ''}
+                      {e.valid?.source === '原快照' ? (e.carried ? '原报告基期 · ' : '历史快照 · ') : ''}
                       {e.valid?.date || '暂无有效读数'} ·{' '}
                       {e.rule.auto_metric ? (data.managed ? '自动巡检' : '随数据刷新') : '手动 AI'} ·{' '}
                       {e.due && !e.paused ? '复核日 ' + e.due : '每 ' + e.rule.days + ' 天'}
                     </small>
                   </div>
+                  {e.issue && e.issue !== e.last?.issue && <small className="company">{e.issue}</small>}
+                  {!e.due && !e.paused && e.last?.nextCheck && (
+                    <small className="company">建议复核日 {e.last.nextCheck}</small>
+                  )}
                   {e.last && (e.last.source === 'AI' || e.last.hit === null) && (
                     <div>
                       <EvidenceNote finding={e.last} />
                     </div>
                   )}
+                  {e.carried && e.valid?.url && <Source url={e.valid.url} />}
                   {e.last?.url && <Source url={e.last.url} />}
                   {e.status === '已触发' && <p className="negative">{e.rule.action}</p>}
                   <details>

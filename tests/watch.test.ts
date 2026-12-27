@@ -145,7 +145,7 @@ test('a 30-day reminder accepts the latest half-year report and expires at the d
     [{ date: plusDays(date, -90) }, '数据期晚于披露日期'],
     [{ date: '' }, '数据期缺失'],
     [{ value: null }, '缺少可比较的实际数值'],
-    [{ evidence: 'not_due' }, '观察期未到'],
+    [{ evidence: 'not_due' }, '观察期未到，但返回了矛盾的读数'],
     [{ evidence: 'not_disclosed' }, '尚未披露'],
     [{ evidence: 'mismatch' }, '披露口径不符'],
     [{ evidence: 'incomplete' }, '证据不完整'],
@@ -175,4 +175,125 @@ test('current readings cannot borrow quarterly validity, and legacy notes keep c
   assert.equal(findingText(legacy).issue, '旧版披露时限限制')
   assert.equal(findingText(legacy).note, '中报已超30天窗口，未见更新。')
   assert.match(legacy.note, /^缺少可核验/)
+})
+
+const waiting = {
+  ...result,
+  date: '',
+  published: '',
+  url: '',
+  value: null,
+  evidence: 'not_due' as const,
+  verdict: 'unknown' as const,
+  note: '下季尚未结束',
+  nextCheck: plusDays(date, 14),
+}
+test('a scheduling check carries a valid clear or hit without extending evidence deadlines', () => {
+  for (const hit of [true, false]) {
+    const e = make()
+    e.rule.priority = 'P0'
+    applyChecks([e], [{ ...result, value: hit ? 17 : 20 }], urls)
+    e.history[0].checked = plusDays(date, -21)
+    e.history[0].date = e.history[0].published = plusDays(date, -22)
+    assert.equal(applyChecks([e], [waiting], urls), 0)
+    assert.equal(observation(e).carried, true)
+    assert.equal(observation(e).status, hit ? '已触发' : '未触发')
+    assert.equal(observation(e).due, plusDays(date, 9))
+    assert.equal(e.history[0].hit, null)
+    assert.equal(e.history[1].hit, hit)
+    applyChecks([e], [{ ...waiting, nextCheck: plusDays(date, 2) }], urls)
+    assert.equal(observation(e).due, plusDays(date, 2))
+    e.history[0].nextCheck = date
+    assert.equal(observation(e).status, '已到期')
+    assert.equal(observation(e).carried, false)
+    e.paused = true
+    assert.equal(observation(e).status, '已暂停')
+  }
+})
+test('not due cannot clear absent, superseded, failed or expired evidence', () => {
+  const e = make()
+  assert.equal(applyChecks([e], [waiting], urls), 1)
+  assert.equal(observation(e).status, '待核实')
+  applyChecks([e], [{ ...result, value: 22, date: plusDays(date, -185) }], urls)
+  applyChecks([e], [waiting], urls)
+  assert.equal(observation(e).due, plusDays(date, 1))
+  assert.equal(
+    observation(e, undefined, { financialDate: date, version: '1', negative: [], missing: [], uncertain: [] })
+      .status,
+    '待核实',
+  )
+  e.history[1].expires = date
+  assert.equal(observation(e).status, '已到期')
+  for (const evidence of ['not_disclosed', 'incomplete', 'mismatch'] as const) {
+    applyChecks([e], [{ ...result, value: 24 }], urls)
+    applyChecks([e], [{ ...waiting, evidence }], urls)
+    for (let i = 0; i < 24; i++) applyChecks([e], [{ ...waiting, note: '检查' + i }], urls)
+    assert.equal(e.history.length, 20)
+    assert.equal(observation(e).status, '待核实')
+    assert.equal(observation(e).valid?.value, 24)
+  }
+})
+test('only matching and explicitly dated report KPI snapshots can carry through a waiting period', () => {
+  const s = initial()
+  const t = presets.find((t) => t.symbol === 'LII')!
+  const prev = plusDays(date, -88)
+  const e = make()
+  e.rule.priority = 'P0'
+  const k = {
+    id: e.id,
+    name: e.rule.name,
+    op: e.rule.op,
+    threshold: e.rule.threshold,
+    unit: e.rule.unit,
+    current: 24,
+    priority: 'P0' as const,
+    action: '复核',
+  }
+  const target = { ...t, report_symbol: t.symbol, report_date: date, sentinels: [k] }
+  e.history = [{ checked: date, date, source: '原快照', value: 24, hit: false, note: '历史快照', url: '' }]
+  applyChecks([e], [waiting], urls)
+  assert.equal(observation(e, target).status, '待核实')
+  const report = {
+    version: date,
+    missing: [],
+    negative: [],
+    uncertain: [],
+    native: target,
+    financialDate: prev,
+    baselineDates: { [e.id]: prev },
+  }
+  assert.equal(observation(e, target, report).valid?.date, prev)
+  assert.equal(observation(e, target, { ...report, baselineDates: {} }).status, '待核实')
+  assert.equal(
+    observation(e, target, { ...report, native: { ...target, sentinels: [{ ...k, current: 25 }] } }).status,
+    '待核实',
+  )
+  s.custom = [target]
+  s.watches = { LII: { ideas: [], entries: [e] } }
+  s.quotes[t.quote_code] = { price: 100, change_pct: 0 }
+  const read = () => monitor(s, undefined, { evidence: new Map([['LII', report]]) })
+  const m = read()
+  assert.equal(m.observations.find((o) => o.symbol === 'LII')?.status, '未触发')
+  assert.ok(!m.ranked[0].decision.reasons.some((r) => r.includes('P0')))
+  assert.equal(e.history[1].date, date)
+  k.current = 15
+  e.history[1].value = 15
+  e.history[1].hit = true
+  assert.equal(read().ranked[0].decision.gate, 'VETO')
+  assert.ok(read().observations.find((o) => o.symbol === 'LII')?.breached)
+})
+
+test('scheduling cannot bury an earlier deadline or hide a newer filing', () => {
+  const e = make()
+  const past = plusDays(date, -4)
+  applyChecks([e], [{ ...result, date: past, published: past, value: 21 }], urls)
+  e.history[0].checked = past
+  const newer = { financialDate: date, missing: [], negative: [], uncertain: [], version: date }
+  assert.equal(observation(e, undefined, newer).status, '待核实')
+  applyChecks([e], [{ ...waiting, nextCheck: plusDays(date, 1) }], urls)
+  for (let i = 0; i < 24; i++) applyChecks([e], [{ ...waiting, note: '下一期' + i }], urls)
+  assert.equal(observation(e).due, plusDays(date, 1))
+  assert.equal(observation(e).status, '未触发')
+  assert.equal(observation(e, undefined, newer).status, '待核实')
+  assert.equal(e.history.length, 20)
 })

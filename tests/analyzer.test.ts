@@ -252,7 +252,7 @@ describe('structured analysis responses', () => {
   })
 
   test('watch reviews request the configured model, required web search and evidence type', async () => {
-    parts.watch_review = { results: [{ id: '1', evidence: 'not_due', verdict: 'unknown',
+    parts.watch_review = { results: [{ id: '1', evidence: 'not_due', verdict: 'unknown', nextCheck: '',
       value: null, note: '观察期未到', unit: '', url: '', date: '', published: '' }] }
     const calls = setup(body => complete(body.text.format.name))
     const response = await runWatchAnalysis(checkSchema, 'watch_review', 'sample')

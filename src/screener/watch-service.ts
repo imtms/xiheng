@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { autoMetric, now, operator, priority, type Target } from './model.js'
 import { commit, Conflict, find, load } from './service.js'
-import { context } from './reports.js'
+import { context, watchEvidence } from './reports.js'
+import type { Evidence } from './workflow.js'
 import { analysisModel } from '../lib/analysis-config.js'
 import { runWatchAnalysis } from '../services/analyzer.js'
 import {
@@ -64,7 +65,7 @@ function requireLatest(symbol: string, version: string) {
   if (data.version !== version) throw new Conflict('观察数据已改变，请重新打开后核对。')
   return data
 }
-export function watchView(symbol: string) {
+export function watchView(symbol: string, report?: Evidence) {
   const { t, book, entries, version } = snapshot(symbol)
   return {
     symbol: t.symbol,
@@ -74,7 +75,7 @@ export function watchView(symbol: string) {
     managed: !!book.entries,
     ideas: book.ideas,
     suggested: book.suggested,
-    entries: entries.map((e) => ({ ...e, ...observation(e) })),
+    entries: entries.map((e) => ({ ...e, ...observation(e, t, report) })),
     job: jobs.get(t.symbol),
     configured: !!process.env.OPENAI_API_KEY,
     model: analysisModel,
@@ -129,7 +130,7 @@ export function batchWatches(
   return result
 }
 
-export function changeWatch(symbol: string, p: z.infer<typeof changeSchema>) {
+export function changeWatch(symbol: string, p: z.infer<typeof changeSchema>, report?: Evidence) {
   const data = requireLatest(symbol, p.version)
   const { entries, book, t } = data
   if (jobs.get(t.symbol)?.running) throw new Conflict('请等待该标的的 AI 复核完成。')
@@ -170,7 +171,7 @@ export function changeWatch(symbol: string, p: z.infer<typeof changeSchema>) {
   book.entries = entries
   write(data)
   jobs.delete(t.symbol)
-  return watchView(symbol)
+  return watchView(symbol, report)
 }
 
 // Keep the model schema simple. Apply stricter bounds and cross-field checks locally.
@@ -197,6 +198,7 @@ export const checkSchema = z.object({
       id: z.string(),
       date: z.string(),
       published: z.string(),
+      nextCheck: z.string(),
       unit: z.string(),
       value: z.number().nullable(),
       verdict: z.enum(['hit', 'clear', 'unknown']),
@@ -217,12 +219,12 @@ export const checkSchema = z.object({
 function cited(url: string, urls: Set<string>) {
   return urls.has(url) && url.length <= 2048 && /^https?:\/\//i.test(url) && URL.canParse(url)
 }
-type Check = z.infer<typeof checkSchema>['results'][number]
+type Check = Omit<z.infer<typeof checkSchema>['results'][number], 'nextCheck'> & { nextCheck?: string }
 
 function checkIssue(e: Entry, r: Check, urls: Set<string>, maxAge: number) {
   switch (r.evidence) {
     case 'not_due':
-      return '观察期未到'
+      return r.verdict === 'unknown' && r.value === null ? '观察期未到' : '观察期未到，但返回了矛盾的读数'
     case 'not_disclosed':
       return '尚未披露'
     case 'mismatch':
@@ -253,8 +255,10 @@ function checkIssue(e: Entry, r: Check, urls: Set<string>, maxAge: number) {
 
 export function applyChecks(
   entries: Entry[],
-  results: z.infer<typeof checkSchema>['results'],
+  results: Check[],
   urls: Set<string>,
+  t?: Target,
+  report?: Evidence,
 ) {
   let missing = 0
   for (const e of entries) {
@@ -262,7 +266,13 @@ export function applyChecks(
     const r = matches.length === 1 ? matches[0] : undefined
     const maxAge = r?.evidence === 'current' ? 7 : 185
     const issue = r ? checkIssue(e, r, urls, maxAge) : matches.length ? '模型重复返回该条件' : '模型遗漏该条件'
-    if (issue) missing++
+    const nextCheck =
+      issue === '观察期未到' &&
+      r?.nextCheck &&
+      z.iso.date().safeParse(r.nextCheck).success &&
+      r.nextCheck > today()
+        ? r.nextCheck
+        : undefined
     const supported = r && !issue
     const event = e.rule.kind === 'event'
     record(e, {
@@ -270,6 +280,7 @@ export function applyChecks(
       source: 'AI',
       model: analysisModel,
       issue,
+      nextCheck,
       date: r && validDay(r.date) ? r.date : '',
       published: r && validDay(r.published) ? r.published : undefined,
       expires: supported ? plusDays(r.date, maxAge + 1) : undefined,
@@ -278,6 +289,7 @@ export function applyChecks(
       hit: !supported ? null : event ? r.verdict === 'hit' : compare(e.rule, r.value!),
       note: r?.note.trim().slice(0, 500) || issue || '',
     })
+    if (issue && !observation(e, t, report).carried) missing++
   }
   return missing
 }
@@ -294,6 +306,7 @@ evidence 按下列口径填写：
 latest_period 仅用于截至今天已核实为最新适用期的定期报告或周期性经营数据。包括最新季度或半年度数据，即使公告早于 days 天前仍可用。数据期末须在 ${plusDays(today(), -185)} 或之后。明确指定年份、季度或其他时段时，禁止拿别的期间替代。
 current 用于行情、估值倍数或高频数据，须为最新可得且数据期距今不超过 7 天。event 仅用于有直接证据支持已发生或明确排除的事件，value=null，未查到公告不能判 clear。
 number 必须给出同口径、同期间、同币种的实际数值，按规则原单位返回，百分比用百分点数。可据同一报告中的完整数据计算并在 note 给出算式。不得用预测、区间中点、定性描述或单期值代替指定的多期条件。仅按条件判断 hit 或 clear，后台独立比较阈值。
+周期性指标首次核验应查找最近已披露且适用的基期。已披露新一期但未核实、口径变化、证据缺失时不得填 not_due。只有明确尚未到下一观察窗口才可填 not_due，nextCheck 填下一次应核验的北京时间日期 YYYY-MM-DD，不确定或其他情形填空字符串。不得为等待新一期而覆盖此前有效结论。
 观察时点未到、尚未披露、口径不符、数据或证据不完整时，evidence 分别填 not_due、not_disclosed、mismatch、incomplete，verdict 必须为 unknown，value=null，缺失日期及来源留空，说明还缺什么、何时再查。\n${JSON.stringify(rules)}`
 }
 
@@ -333,18 +346,26 @@ async function analyze(t: Target, request: Request, entries: Entry[]) {
   const selected = entries.filter((e) => request.ids.includes(e.id))
   const input = base + reviewPrompt(selected)
   const { data, urls } = await runWatchAnalysis(checkSchema, 'watch_review', input)
+  const report = await watchEvidence(t.symbol).catch(() => undefined)
   const next = requireLatest(t.symbol, request.version)
   const missing = applyChecks(
     next.entries.filter((e) => request.ids.includes(e.id)),
     data.results,
     urls,
+    next.t,
+    report,
   )
   next.book.entries = next.entries
   write(next)
-  const hits = next.entries.filter(
-    (e) => request.ids.includes(e.id) && observation(e).status === '已触发',
-  ).length
-  return `已复核 ${selected.length} 项 · ${hits} 项触发 · ${missing} 项待核实`
+  const states = next.entries
+    .filter((e) => request.ids.includes(e.id))
+    .map((e) => observation(e, next.t, report))
+  const hits = states.filter((s) => s.status === '已触发').length
+  const carried = states.filter((s) => s.carried).length
+  return (
+    `已复核 ${selected.length} 项 · ${hits} 项触发 · ${missing} 项待核实` +
+    (carried ? ' · 其中 ' + carried + ' 项沿用上期' : '')
+  )
 }
 export function startWatch(symbol: string, p: Request) {
   const { t, entries } = requireLatest(symbol, p.version)
