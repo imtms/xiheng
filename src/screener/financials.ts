@@ -422,6 +422,33 @@ const annual = (rows: Statement[]) => rows.filter((r) => dateOf(r).endsWith('12-
 const num = (r: Statement, key: string) => Number(r[key]) || 0
 const cnFinancialNameRe = /银行|证券|保险|信托|期货|东方财富|申万宏源|中金公司|中信建投/i
 
+// Consolidated year-to-date EBIT. The scanner's trailing operating profit is a different measure.
+export function cnYtdEbit(symbol: string, row?: Statement) {
+  if (!row || row.SECUCODE !== symbol || row.CURRENCY !== 'CNY' || row.ORG_TYPE !== '通用') return
+  const date = dateOf(row)
+  const published = String(row.NOTICE_DATE ?? '').slice(0, 10)
+  const { TOTAL_PROFIT: profit, FE_INTEREST_EXPENSE: interest, OPERATE_INCOME: revenue } = row
+  if (
+    !/-(03-31|06-30|09-30|12-31)$/.test(date) ||
+    published < date ||
+    typeof profit !== 'number' ||
+    typeof interest !== 'number' ||
+    typeof revenue !== 'number' ||
+    ![profit, interest, revenue].every(Number.isFinite) ||
+    revenue <= 0 ||
+    interest < 0
+  )
+    return
+  return {
+    symbol,
+    date,
+    published,
+    value: ((profit + interest) / revenue) * 100,
+    note: `东方财富合并利润表 · 年初至期末 EBIT 率 =（利润总额 ${profit} + 利息费用 ${interest}）÷ 营业收入 ${revenue} × 100%`,
+  }
+}
+export type CnYtdEbit = NonNullable<ReturnType<typeof cnYtdEbit>>
+
 function ttm(rows: Statement[]) {
   const recent = rows[0],
     date = dateOf(recent),
@@ -699,6 +726,7 @@ export function cnSnapshot(
     cfo_b: round(cfo / B),
     true_capex_b: round(capex / B),
     cas_interest_b: round(interest / B),
+    cn_ytd_ebit: cnYtdEbit(symbol, income[0]),
     fcf_ex_sbc_b: round(fcf / B),
     cash_b: round(cash / B, 3),
     debt_b: round(debt / B, 3),

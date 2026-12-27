@@ -867,6 +867,7 @@ export async function refreshFinancials(
     end,
     '财报',
     source,
+    'cn_ytd_ebit' in snap ? (snap.cn_ytd_ebit ?? null) : undefined,
   )
   if (watchOnly) {
     if (needsPrice) {

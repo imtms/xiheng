@@ -1,3 +1,4 @@
+import type { CnYtdEbit } from './financials.js'
 import { policy, type Target } from './model.js'
 import { today, validDay, plusDays, type Signal } from './watch.js'
 import { modelPeriod, type Evaluation, type Gate } from './valuation.js'
@@ -12,6 +13,8 @@ export type Evidence = {
   native?: Target
   financialDate?: string
   baselineDates?: Record<string, string>
+  semiannualIds?: string[]
+  cnYtdEbit?: CnYtdEbit
   due?: boolean
 }
 type Input = {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { test } from 'bun:test'
+import { test, setSystemTime } from 'bun:test'
+import { kpiBaseline } from '../src/screener/reports.js'
+import { cnYtdEbit } from '../src/screener/financials.js'
 import { initial, monitor, presets, stateSchema } from '../src/screener/portfolio.js'
 import { alerts } from '../src/screener/bark.js'
 import { applyChecks, changeSchema, requestSchema, reviewPrompt } from '../src/screener/watch-service.js'
@@ -296,4 +298,139 @@ test('scheduling cannot bury an earlier deadline or hide a newer filing', () => 
   assert.equal(observation(e).status, '未触发')
   assert.equal(observation(e, undefined, newer).status, '待核实')
   assert.equal(e.history.length, 20)
+})
+
+test('report baselines require a dated, matching actual instead of a future threshold', () => {
+  const k = {
+    cadence: '半年报、年报',
+    hypothesis: '2026年上半年为46.87%，同比下降；若2026年报跌破45%，核实。',
+    unit: '%',
+    current: 46.87,
+  }
+  assert.equal(kpiBaseline(k), '2026-06-30')
+  assert.equal(kpiBaseline({ ...k, hypothesis: '截至2026-09-30为81.4%，现金流', current: 81.4 }), '2026-09-30')
+  for (const change of [
+    { hypothesis: '若截至2026-12-31为46.87%，复核' },
+    { current: 45 },
+    { unit: '倍' },
+    { cadence: '基线为截至2026-09-30' },
+  ]) {
+    assert.equal(kpiBaseline({ ...k, ...change }), undefined)
+  }
+})
+test('only a semiannual KPI can use June through Q3, with original expiry and veto preserved', () => {
+  try {
+    setSystemTime(new Date('2026-12-28T00:00:00Z'))
+    const e = make()
+    const t = presets[0]
+    const checked = '2026-12-26'
+    e.history = [{ source: '原快照', checked, date: checked, hit: false, value: 24, note: '快照', url: '' }]
+    const k = {
+      id: e.id,
+      name: e.rule.name,
+      unit: e.rule.unit,
+      current: 24,
+      threshold: e.rule.threshold,
+      op: e.rule.op,
+      priority: 'P0' as const,
+      action: '复核',
+    }
+    const target = { ...t, report_symbol: t.symbol, report_date: checked, sentinels: [k] }
+    const report = {
+      native: target,
+      financialDate: '2026-09-30',
+      baselineDates: { [e.id]: '2026-06-30' },
+      semiannualIds: [e.id],
+      version: checked,
+      missing: [],
+      negative: [],
+      uncertain: [],
+    }
+    applyChecks([e], [{ ...waiting, nextCheck: '2027-03-28' }], urls)
+    assert.equal(observation(e, target, report).status, '未触发')
+    assert.equal(observation(e, target, report).due, '2027-01-02')
+    assert.equal(observation(e, target, report).issue, undefined)
+    assert.ok(reviewPrompt([e]).includes('"priorPeriod":""'))
+    assert.equal(observation(e, target, { ...report, semiannualIds: [] }).status, '待核实')
+    assert.equal(observation(e, target, { ...report, financialDate: '2026-12-31' }).status, '待核实')
+    e.history[1].hit = true
+    k.current = e.history[1].value = 15
+    assert.equal(observation(e, target, report).status, '已触发')
+    setSystemTime(new Date('2027-01-02T00:00:00Z'))
+    assert.equal(observation(e, target, report).status, '已到期')
+  } finally {
+    setSystemTime()
+  }
+})
+test('A-share cumulative EBIT uses same-period income statement fields, never a failed citation or TTM proxy', () => {
+  const symbol = '000001.SZ'
+  const end = [0, 1]
+    .flatMap((n) => ['12-31', '09-30', '06-30', '03-31'].map((s) => Number(date.slice(0, 4)) - n + '-' + s))
+    .find((d) => d <= date)!
+  const row = {
+    SECUCODE: symbol,
+    REPORT_DATE: end,
+    NOTICE_DATE: date,
+    ORG_TYPE: '通用',
+    CURRENCY: 'CNY',
+    TOTAL_PROFIT: 32,
+    FE_INTEREST_EXPENSE: 4,
+    OPERATE_INCOME: 100,
+    OPERATE_PROFIT: 15,
+  }
+  const report = {
+    cnYtdEbit: cnYtdEbit(symbol, row),
+    version: date,
+    financialDate: end,
+    missing: [],
+    negative: [],
+    uncertain: [],
+  }
+  assert.equal(report.cnYtdEbit?.value, 36)
+  for (const change of [
+    { FE_INTEREST_EXPENSE: null },
+    { OPERATE_INCOME: 0 },
+    { SECUCODE: '600000.SH' },
+    { TOTAL_PROFIT: null },
+  ]) {
+    assert.equal(cnYtdEbit(symbol, { ...row, ...change }), undefined)
+  }
+  const t = { ...presets[0], market: 'CN' as const, symbol, forensic_summary: {} }
+  const e = make()
+  e.rule = {
+    ...e.rule,
+    auto_metric: 'opm_pct',
+    thesis: '按合并年初至报告期末EBIT（利润总额加利息费用）除以同期营业收入计算。',
+    threshold: 32,
+    op: 'lt',
+  }
+  applyChecks([e], [{ ...result, date: end, value: 5, note: '不可信的读数' }], new Set())
+  assert.equal(observation(e, t).status, '待核实')
+  const m = observation(e, t, report)
+  assert.equal(m.status, '未触发')
+  assert.equal(m.valid?.value, 36)
+  assert.equal(m.valid?.source, '财报')
+  assert.equal(observation(e, { ...t, symbol: '600000.SH' }, report).status, '待核实')
+  assert.equal(e.history[0].hit, null)
+  assert.equal(
+    observation(e, t, { ...report, cnYtdEbit: { ...report.cnYtdEbit!, date: plusDays(end, -1) } }).status,
+    '待核实',
+  )
+  assert.equal(observation({ ...e, rule: { ...e.rule, thesis: '单季 EBIT' } }, t, report).status, '待核实')
+  assert.equal(
+    observation(e, t, { ...report, cnYtdEbit: cnYtdEbit(symbol, { ...row, TOTAL_PROFIT: 12 }) }).status,
+    '已触发',
+  )
+  const book = { entries: [e], ideas: [] }
+  observeMetrics(book, { opm_pct: 15 }, end, '财报', '报表', report.cnYtdEbit)
+  assert.equal(e.history[0].value, 36)
+  assert.equal(e.history[0].hit, false)
+  observeMetrics(book, { opm_pct: 15 }, end, '财报', '报表', null)
+  assert.equal(e.history[0].hit, null)
+})
+test('PDF page anchors may differ, but document paths and query parameters must match', () => {
+  const pdf = url + '.pdf?report=3'
+  const e = make()
+  assert.equal(applyChecks([e], [{ ...result, url: pdf + '#page=12' }], new Set([pdf])), 0)
+  assert.equal(applyChecks([e], [{ ...result, url: pdf + '#page=12' }], new Set([pdf + '0'])), 1)
 })

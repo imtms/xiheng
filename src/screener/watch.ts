@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { CnYtdEbit } from './financials.js'
 import type { Evidence } from './workflow.js'
 import { autoMetric, now, operator, priority, symbolKey, type Sentinel, type Target } from './model.js'
 
@@ -133,6 +134,16 @@ export function findingText(f: Finding) {
 // A scheduling result may defer a check, but cannot repair an intervening evidence failure.
 const waiting = (f: Finding) => f.source === 'AI' && f.hit === null && f.issue === '观察期未到'
 
+// A Q1/Q3 filing does not supersede a metric disclosed only at half-year and year-end.
+function interimQuarter(report: Evidence | undefined, id: string, baseline: string, day: string) {
+  if (!report?.semiannualIds?.includes(id)) return false
+  const year = Number(baseline.slice(0, 4))
+  return (
+    (baseline.endsWith('-06-30') && day === year + '-09-30') ||
+    (baseline.endsWith('-12-31') && day === year + 1 + '-03-31')
+  )
+}
+
 function priorReading(e: Entry, f: Finding, t?: Target, report?: Evidence): Finding | undefined {
   const checked = f.checked.slice(0, 10)
   if (!validDay(checked) || !validDay(f.date) || f.date > checked) return
@@ -151,7 +162,8 @@ function priorReading(e: Entry, f: Finding, t?: Target, report?: Evidence): Find
     !day ||
     !validDay(day) ||
     day > checked ||
-    day !== report?.financialDate ||
+    !report?.financialDate ||
+    (day !== report.financialDate && !interimQuarter(report, e.id, day, report.financialDate)) ||
     native.report_date !== checked ||
     t.report_date !== checked ||
     !k ||
@@ -166,15 +178,77 @@ function priorReading(e: Entry, f: Finding, t?: Target, report?: Evidence): Find
   return { ...f, date: day }
 }
 
+function cumulativeMargin(rule: Rule) {
+  return rule.auto_metric === 'opm_pct' && /年初至|年内累计|年初起|YTD/i.test(rule.thesis)
+}
+function sameEbitBasis(rule: Rule, row: CnYtdEbit) {
+  if (
+    !validDay(row.date) ||
+    !validDay(row.published) ||
+    row.published < row.date ||
+    !Number.isFinite(row.value)
+  )
+    return false
+  const basis = rule.thesis.replace(/\s/g, '')
+  return (
+    rule.unit === '%' &&
+    /合并(?:年初至期末|年内累计|年初至报告期末)EBIT[（(]利润总额(?:加|[+＋])利息费用[）)](?:除以|[÷/])同期营业收入/i.test(
+      basis,
+    )
+  )
+}
+
+// Neither the failed AI citation nor its text supplies a value. Recompute from a matching statement.
+function statementReading(e: Entry, t?: Target, report?: Evidence): Finding | undefined {
+  const last = e.history.find((f) => !waiting(f))
+  if (
+    t?.market !== 'CN' ||
+    last?.source !== 'AI' ||
+    last.hit !== null ||
+    last.issue !== '来源未在本次检索中核实' ||
+    !cumulativeMargin(e.rule)
+  )
+    return
+  const row = report?.cnYtdEbit
+  const checked = last.checked.slice(0, 10)
+  if (
+    !row ||
+    row.symbol !== t.symbol ||
+    !sameEbitBasis(e.rule, row) ||
+    row.date !== last.date ||
+    row.published !== last.published ||
+    !validDay(checked) ||
+    row.published > checked ||
+    (report?.financialDate && report.financialDate > row.date)
+  )
+    return
+  const hit = compare(e.rule, row.value)
+  const prior = e.history.find((h) => h.hit !== null)
+  if (prior && (prior.date > row.date || (prior.date === row.date && prior.hit !== hit))) return
+  const { date, published, value, note } = row
+  return {
+    date,
+    published,
+    value,
+    note,
+    checked: last.checked,
+    source: '财报',
+    hit,
+    url: '',
+    expires: plusDays(date, 186),
+  }
+}
+
 export function observation(e: Entry, t?: Target, report?: Evidence) {
   const last = e.history[0]
   const valid = e.history.find((f) => f.hit !== null)
   const deferred = !!last && waiting(last)
-  const prior =
-    deferred && valid && e.history.find((f) => !waiting(f)) === valid
-      ? priorReading(e, valid, t, report)
-      : undefined
-  const basis = deferred ? prior : last
+  const statement = statementReading(e, t, report)
+  const prior = deferred
+    ? (statement ??
+      (valid && e.history.find((f) => !waiting(f)) === valid ? priorReading(e, valid, t, report) : undefined))
+    : undefined
+  const basis = deferred ? prior : (statement ?? last)
   const checked = basis?.checked.slice(0, 10) ?? ''
   const interval = priceMetric(e.rule) && basis?.source === '行情' ? 1 : e.rule.days
   let due = checked && validDay(checked) ? plusDays(checked, interval) : ''
@@ -198,7 +272,12 @@ export function observation(e: Entry, t?: Target, report?: Evidence) {
     !priceMetric(e.rule) &&
     basis.source !== '行情' &&
     [report?.financialDate, t?.forensic_summary?.report_end].some(
-      (d) => typeof d === 'string' && validDay(d) && d > basis.date && (deferred || d > checked),
+      (d) =>
+        typeof d === 'string' &&
+        validDay(d) &&
+        d > basis.date &&
+        (deferred || d > checked || !!statement) &&
+        !interimQuarter(report, e.id, basis.date, d),
     )
   const status = e.paused
     ? '已暂停'
@@ -214,15 +293,23 @@ export function observation(e: Entry, t?: Target, report?: Evidence) {
     ? '已有更新财报，需重新核验'
     : deferred && !prior
       ? '观察期未到，缺少可沿用的同口径结论'
-      : last?.hit === null
+      : !statement && !prior && last?.hit === null
         ? findingText(last).issue
         : undefined
-  return { status, due: status === '待核实' ? '' : due, valid: prior ?? valid, last, carried, issue }
+  return {
+    status,
+    due: status === '待核实' ? '' : due,
+    valid: prior ?? statement ?? valid,
+    last,
+    carried,
+    issue,
+    recomputed: !!statement,
+  }
 }
 export function sentinels(t: Target, book?: Book, report?: Evidence) {
   if (t.review_status !== 'verified') return []
   return entriesFor(t, book).map((e) => {
-    const { status, due, valid, last, carried, issue } = observation(e, t, report)
+    const { status, due, valid, last, carried, issue, recomputed } = observation(e, t, report)
     const { name: metric, priority, op, threshold, unit, action, kind, auto_metric } = e.rule
     return {
       symbol: t.symbol,
@@ -244,7 +331,8 @@ export function sentinels(t: Target, book?: Book, report?: Evidence) {
       previousHit: valid?.hit,
       issue,
       carried,
-      source: carried ? valid?.source : last?.source,
+      recomputed,
+      source: carried || recomputed ? valid?.source : last?.source,
       condition: condition(e.rule),
       breached: status === '已触发',
     }
@@ -298,11 +386,14 @@ export function observeMetrics(
   date: string,
   source: '行情' | '财报',
   note: string,
+  ytd?: CnYtdEbit | null,
 ) {
   for (const e of book?.entries ?? []) {
     const k = e.rule.auto_metric
     if (e.paused || !k || !(k in values)) continue
-    const n = values[k]
+    const cumulative = ytd !== undefined && cumulativeMargin(e.rule)
+    const statement = cumulative && ytd && ytd.date === date && sameEbitBasis(e.rule, ytd) ? ytd : undefined
+    const n = cumulative ? statement?.value : values[k]
     const prior = observation(e).valid
     const usable =
       typeof n === 'number' &&
@@ -317,7 +408,9 @@ export function observeMetrics(
       date,
       value: usable ? n : null,
       hit: usable ? compare(e.rule, n) : null,
-      note: usable ? note : '缺少同口径新数据或财报期末过旧，需核实。',
+      published: statement?.published,
+      expires: statement && usable ? plusDays(date, 186) : undefined,
+      note: usable ? (statement?.note ?? note) : '缺少同口径新数据或财报期末过旧，需核实。',
       url: '',
     })
   }

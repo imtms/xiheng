@@ -217,7 +217,12 @@ export const checkSchema = z.object({
   ),
 })
 function cited(url: string, urls: Set<string>) {
-  return urls.has(url) && url.length <= 2048 && /^https?:\/\//i.test(url) && URL.canParse(url)
+  if (url.length > 2048 || !/^https?:\/\//i.test(url) || !URL.canParse(url)) return false
+  if (urls.has(url)) return true
+  // A PDF page anchor is local navigation, not part of the document request.
+  if (!/\.pdf$/i.test(new URL(url).pathname)) return false
+  const documentUrl = (s: string) => s.replace(/#page=\d+$/i, '')
+  return [...urls].some((s) => documentUrl(s) === documentUrl(url))
 }
 type Check = Omit<z.infer<typeof checkSchema>['results'][number], 'nextCheck'> & { nextCheck?: string }
 
@@ -289,7 +294,7 @@ export function applyChecks(
       hit: !supported ? null : event ? r.verdict === 'hit' : compare(e.rule, r.value!),
       note: r?.note.trim().slice(0, 500) || issue || '',
     })
-    if (issue && !observation(e, t, report).carried) missing++
+    if (issue && ['待核实', '已到期'].includes(observation(e, t, report).status)) missing++
   }
   return missing
 }
@@ -298,7 +303,8 @@ export function reviewPrompt(selected: Entry[]) {
     id,
     ...rule,
     sourceHint: basis || history.find((h) => h.url)?.url || '',
-    priorPeriod: history.find((h) => h.hit !== null)?.date || '',
+    // Original snapshots store the report creation day, not a verified period end.
+    priorPeriod: history.find((h) => h.hit !== null && h.source !== '原快照')?.date || '',
   }))
   return `逐项联网复核。每个 id 仅返回一次。days 只表示下次检查间隔，不限制披露日期。sourceHint 和旧记录只作检索线索，必须检查有无更新或更正公告，url 填本次检索实际返回的一手来源完整链接。
 date 是数据期末或事件日，published 是实际披露日期，均为 YYYY-MM-DD，禁止用今天冒充披露日期。note 简述具体事实、取值依据或缺口，不嵌入链接。

@@ -14,6 +14,33 @@ import {
 import type { Evidence } from './workflow.js'
 import { createMigrationReviewSchedule, isReviewDue } from '../lib/review.js'
 import { classify } from './analysis.js'
+import { cnYtdEbit, type Statement } from './financials.js'
+import { read } from './storage.js'
+
+// Use an explicit period paired with the actual KPI value. Never use a future test date,
+// a forecast, the report generation date, or another metric's balance sheet date.
+export function kpiBaseline(k: { cadence?: string; hypothesis: string; current: number; unit: string }) {
+  const explicit = /基线(?:为)?(?:截至)?\s*(\d{4}-\d{2}-\d{2})/.exec(k.cadence ?? '')?.[1]
+  const match =
+    /^(?:截至)?(?:(\d{4}-\d{2}-\d{2})|(\d{4})年(上半年|下半年|前三季度|一季度|全年))(?:为|确认|达)\s*([+−-]?\d+(?:\.\d+)?)([^，,；;。\s]*)/.exec(
+      typeof k.hypothesis === 'string' ? k.hypothesis.trim() : '',
+    )
+  if (!match) return explicit
+  const [, iso, year, term, number, unit] = match
+  const ends: Record<string, string> = {
+    上半年: '06-30',
+    下半年: '12-31',
+    前三季度: '09-30',
+    一季度: '03-31',
+    全年: '12-31',
+  }
+  const day = iso || year + '-' + ends[term]
+  if (typeof k.unit !== 'string') return
+  const expectedUnit = k.unit.trim().replace(/\s+CNY$/, '')
+  if ((explicit && explicit !== day) || Number(number.replace('−', '-')) !== k.current || unit !== expectedUnit)
+    return
+  return day
+}
 
 interface Report {
   company: {
@@ -119,10 +146,25 @@ function evidenceFor(listing: ReportListing, report: Report): Evidence {
     financialDate: listing.financialDate ?? undefined,
     baselineDates: Object.fromEntries(
       (report.kpis ?? []).flatMap((k) => {
-        const day = /基线(?:为)?(?:截至)?\s*(\d{4}-\d{2}-\d{2})/.exec(k.cadence ?? '')?.[1]
+        const day = kpiBaseline(k)
         return day ? [[listing.key + '-' + k.id, day]] : []
       }),
     ),
+    semiannualIds: (report.kpis ?? [])
+      .filter((k) => /^(半年报|中报)(?:、|及|和|与)年报(?:[；;]|$)/.test(k.cadence ?? ''))
+      .map((k) => listing.key + '-' + k.id),
+    // Read only when the condition explicitly requires a cumulative mainland income statement.
+    get cnYtdEbit() {
+      if (!/^\d{6}\.(SH|SZ)$/.test(listing.key)) return
+      try {
+        const data = read<Statement[][] | null>('cache/fin_cn_' + listing.key + '.json', null)
+        const row = data?.[2]?.[0]
+        if (!row || data?.[0]?.[0]?.REPORT_DATE !== row.REPORT_DATE) return
+        return cnYtdEbit(listing.key, row)
+      } catch {
+        return undefined
+      }
+    },
     due: isReviewDue(
       listing.nextReviewAt ?? createMigrationReviewSchedule(listing.valuationGeneratedAt).nextReviewAt,
     ),

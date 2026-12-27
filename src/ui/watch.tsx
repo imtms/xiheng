@@ -27,7 +27,11 @@ function Badge({ status }: { status: string }) {
     label === '已触发' ? 'danger' : label === '未触发' ? 'positive' : label === '待复核' ? 'watch' : ''
   return <span className={'badge ' + tone}>{label}</span>
 }
+function reading(n: number, computed: boolean) {
+  return computed ? Number(n.toFixed(4)) : n
+}
 function reviewReason(s: Signal) {
+  if (s.recomputed && s.status !== '已到期' && s.status !== '待核实') return '利润表复算'
   if (s.carried) return '沿用上期 · ' + s.due + ' 复核'
   return s.status === '已到期' ? '已到期' : s.status === '待核实' ? s.issue || '待核实' : ''
 }
@@ -217,7 +221,7 @@ export function WatchQueue({
               ),
               (r) => urgency(r.status),
             ],
-            ['上次读数', (r) => (r.current == null ? '—' : r.current + r.unit)],
+            ['上次读数', (r) => (r.current == null ? '—' : reading(r.current, r.recomputed) + r.unit)],
             ['复核日', (r) => r.due || '—', (r) => r.due],
           ]}
         />
@@ -236,7 +240,10 @@ export function WatchQueue({
                     <b>{s.priority}</b> {s.condition}
                     <small>
                       {s.current != null
-                        ? (s.source === '原快照' ? '历史快照 ' : '上次读数 ') + s.current + s.unit + ' · '
+                        ? (s.source === '原快照' ? '历史快照 ' : '上次读数 ') +
+                          reading(s.current, s.recomputed) +
+                          s.unit +
+                          ' · '
                         : ''}
                       {reviewReason(s) || s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
                       {s.previousHit && !s.breached ? ' · 上次已触发' : ''}
@@ -457,7 +464,9 @@ function History({ finding: f, unit }: { finding: Finding; unit: string }) {
         </small>
         <b>
           {f.hit === null ? (f.issue === '观察期未到' ? '未到期' : '待核实') : f.hit ? '已触发' : '未触发'}{' '}
-          {f.value != null ? f.value + unit : ''}
+          {f.value != null
+            ? reading(f.value, f.source === '财报' && f.note.includes('年初至期末 EBIT 率')) + unit
+            : ''}
         </b>
         <Source url={f.url} />
       </div>
@@ -827,16 +836,24 @@ export function WatchDialog({
                   <div className="inline watch-read">
                     {e.valid && (
                       <b>
-                        {e.carried
-                          ? '沿用上期'
-                          : e.last?.hit === null || ['已到期', '待核实'].includes(e.status)
-                            ? e.valid.hit
-                              ? '上次已触发'
-                              : '上次未触发'
-                            : e.rule.kind === 'event'
-                              ? '事件核实'
-                              : '读数'}{' '}
-                        {e.valid.value != null ? e.valid.value + e.rule.unit : ''}
+                        {e.recomputed
+                          ? '利润表复算'
+                          : e.carried
+                            ? '沿用上期'
+                            : e.last?.hit === null || ['已到期', '待核实'].includes(e.status)
+                              ? e.valid.hit
+                                ? '上次已触发'
+                                : '上次未触发'
+                              : e.rule.kind === 'event'
+                                ? '事件核实'
+                                : '读数'}{' '}
+                        {e.valid.value != null
+                          ? reading(
+                              e.valid.value,
+                              e.recomputed ||
+                                (e.valid.source === '财报' && e.valid.note.includes('年初至期末 EBIT 率')),
+                            ) + e.rule.unit
+                          : ''}
                       </b>
                     )}
                     <small>
@@ -851,11 +868,19 @@ export function WatchDialog({
                   {!e.due && !e.paused && e.last?.nextCheck && (
                     <small className="company">建议复核日 {e.last.nextCheck}</small>
                   )}
-                  {e.last && (e.last.source === 'AI' || e.last.hit === null) && (
+                  {e.recomputed && e.valid && (
+                    <div>
+                      <small>
+                        {e.valid.note} · 披露 {e.valid.published}。原 AI 引用未核实，保留在历史中。
+                      </small>
+                    </div>
+                  )}
+                  {!e.recomputed && !e.carried && e.last && (e.last.source === 'AI' || e.last.hit === null) && (
                     <div>
                       <EvidenceNote finding={e.last} />
                     </div>
                   )}
+                  {e.carried && <small className="company">下期尚未到，继续按上期结果判断。</small>}
                   {e.carried && e.valid?.url && <Source url={e.valid.url} />}
                   {e.last?.url && <Source url={e.last.url} />}
                   {e.status === '已触发' && <p className="negative">{e.rule.action}</p>}
