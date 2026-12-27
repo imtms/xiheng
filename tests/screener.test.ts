@@ -17,7 +17,7 @@ import {
   type CompanyFacts,
 } from '../src/screener/financials.js'
 import { buildTarget, classify } from '../src/screener/analysis.js'
-import { computeTechnicals, parseQuotes } from '../src/screener/market.js'
+import { computeTechnicals, parseQuotes, rankPassed, type ScanRow } from '../src/screener/market.js'
 import { parseExternalRatingsCsv } from '../src/screener/service.js'
 const preset = (symbol: string) => presets.find((t) => t.symbol === symbol)!
 for (const [symbol, base, irr, fixed] of [
@@ -461,4 +461,181 @@ test('P2 & P3: Reverse-DCF implied 10Y growth, OE anchor consistency, Morningsta
   assert.ok(firstAlerts.alerts.some((a) => a.title.includes('新扫描')))
   assert.ok(firstAlerts.alerts.some((a) => a.title.includes('复核到期')))
   assert.equal(alerts(rep, false, firstAlerts.next, extra).alerts.length, 0)
+})
+
+test('Anti-overfitting v2: photovoltaic multi-year CapEx trap veto, CIP pulse & no CapEx truncation', () => {
+  const solarCf: CompanyFacts = {
+    facts: {
+      'us-gaap': {
+        Revenues: fySeries([10e9, 14e9, 20e9, 24e9, 25e9]),
+        OperatingIncomeLoss: fySeries([1.5e9, 2.2e9, 3.6e9, 4.2e9, 4.5e9]),
+        NetIncomeLoss: fySeries([1.2e9, 1.8e9, 3.0e9, 3.5e9, 3.6e9]),
+        NetCashProvidedByUsedInOperatingActivities: fySeries([1.4e9, 2.1e9, 3.5e9, 3.9e9, 5.2e9]),
+        // Heavy multi-year CapEx burning cash in Y1-Y4, brief harvest in Y5 so TTM FCF/NI looks >= 75%
+        PaymentsToAcquirePropertyPlantAndEquipment: fySeries([2.2e9, 2.6e9, 3.3e9, 3.1e9, 2.2e9]),
+        DepreciationAndAmortization: fySeries([0.5e9, 0.7e9, 0.9e9, 1.1e9, 1.2e9]),
+        InterestExpense: fySeries([0.1e9, 0.12e9, 0.15e9, 0.18e9, 0.2e9]),
+        CashAndCashEquivalentsAtCarryingValue: balFact(3e9),
+        LongTermDebt: balFact(4e9),
+        StockholdersEquity: balFact(15e9),
+        PropertyPlantAndEquipmentNet: balFact(10e9),
+        ConstructionInProgressGross: {
+          units: {
+            USD: [
+              { form: '10-K', end: '2024-12-31', filed: '2025-02-15', val: 1.5e9 },
+              { form: '10-K', end: '2025-12-31', filed: '2026-02-15', val: 3.6e9 },
+            ],
+          },
+        },
+        WeightedAverageNumberOfDilutedSharesOutstanding: fySeries([0.5e9, 0.5e9, 0.5e9, 0.5e9, 0.5e9], 'shares'),
+      },
+    },
+  }
+  const snap = usSnapshot('SOLAR', 60, solarCf)!
+  assert.ok(snap.fcf_to_ni_pct! >= 75, 'single-year TTM FCF/NI looks artificially clean')
+  assert.ok(snap.cum_fcf_to_ni_pct! < 45, '5-year cumulative FCF/NI exposes heavy CapEx cash drain')
+  assert.ok(snap.cip_to_ppe_pct! > 25 && snap.cip_yoy_pct! > 100)
+  assert.ok(snap.red_flags.some((f) => f.includes('在建工程脉冲')))
+
+  const screened = screen(snap, { strict: true })
+  assert.equal(screened.passed, false)
+  assert.ok(screened.fail_reasons.some((r) => r.includes('近五年累计 FCF')))
+
+  const target = buildTarget(snap, 'Solar Trap Corp', 'Industrials', fallbackMacro)
+  assert.equal(target.model_type, 'fcff_dcf')
+  // CapEx is NOT truncated down to D&A + 2% (~6.8%), instead preserves multi-year avg (~15%+) + 1.5% CIP pulse!
+  assert.ok(target.scenarios.base.capex_pcts[0] > 0.14)
+  assert.ok(target.scenarios.base.capex_pcts[0] > target.scenarios.base.capex_pcts[5])
+})
+
+test('Anti-overfitting v2: deceleration negative Year-1 growth, margin slide, two-cycle digestion & inventory spread', () => {
+  const decelCf: CompanyFacts = {
+    facts: {
+      'us-gaap': {
+        // 5Y strong CAGR (+16%/yr) followed by sharp latest-year contraction (-4%) & OPM slide (-4pp)
+        Revenues: fySeries([2.0e9, 2.8e9, 3.6e9, 4.2e9, 4.03e9]),
+        OperatingIncomeLoss: fySeries([0.36e9, 0.56e9, 0.83e9, 1.01e9, 0.806e9]),
+        NetIncomeLoss: fySeries([0.28e9, 0.44e9, 0.65e9, 0.79e9, 0.62e9]),
+        NetCashProvidedByUsedInOperatingActivities: fySeries([0.32e9, 0.48e9, 0.70e9, 0.85e9, 0.68e9]),
+        PaymentsToAcquirePropertyPlantAndEquipment: fySeries([0.05e9, 0.06e9, 0.07e9, 0.08e9, 0.08e9]),
+        DepreciationAndAmortization: fySeries([0.04e9, 0.05e9, 0.06e9, 0.07e9, 0.07e9]),
+        InterestExpense: fySeries([0.01e9, 0.01e9, 0.01e9, 0.01e9, 0.01e9]),
+        CashAndCashEquivalentsAtCarryingValue: balFact(1.0e9),
+        LongTermDebt: balFact(0),
+        StockholdersEquity: balFact(2.5e9),
+        InventoryNet: {
+          units: {
+            USD: [
+              { form: '10-K', end: '2024-12-31', filed: '2025-02-15', val: 0.4e9 },
+              { form: '10-K', end: '2025-12-31', filed: '2026-02-15', val: 0.56e9 },
+            ],
+          },
+        },
+        WeightedAverageNumberOfDilutedSharesOutstanding: fySeries([0.1e9, 0.1e9, 0.1e9, 0.1e9, 0.1e9], 'shares'),
+      },
+    },
+  }
+  const snap = usSnapshot('FADE', 40, decelCf)!
+  assert.ok(snap.rev_cagr_pct! > 15)
+  assert.ok(snap.recent_rev_yoy_pct! < -3)
+  assert.ok(snap.opm_trend_pp! <= -3.5)
+  assert.ok(snap.inv_vs_rev_spread_pct! > 30)
+  assert.ok(snap.red_flags.some((f) => f.includes('存货增速高于营收')))
+
+  const screened = screen(snap, { strict: true })
+  assert.ok(screened.warnings.some((w) => w.includes('营收显著失速')))
+  assert.ok(screened.warnings.some((w) => w.includes('盈利能力边际下滑')))
+
+  const target = buildTarget(snap, 'Fading Brand Co', 'Consumer Discretionary', fallbackMacro)
+  assert.equal(target.model_type, 'fcff_dcf')
+  // Year-1 growth must be negative instead of floored at +2.5%
+  assert.ok(target.scenarios.base.rev_growths[0] < 0)
+  // Explicit Year-3 (idx 2) and Year-7 (idx 6) digestion troughs
+  assert.ok(target.scenarios.base.ebit_margins[2] < target.scenarios.base.ebit_margins[1])
+  assert.ok(target.scenarios.base.ebit_margins[6] < target.scenarios.base.ebit_margins[5])
+  // No automatic 1.01x margin expansion
+  assert.ok(target.scenarios.base.ebit_margins[9] <= target.scenarios.base.ebit_margins[0])
+
+  const ev = evaluate(target, 40, fallbackMacro, '2026-12-26')
+  assert.ok(ev.zero_growth_val !== null && ev.zero_growth_val > 0)
+  assert.ok(ev.overfit_warnings.length > 0)
+  assert.equal(ev.draft_verdict, '折价待排雷', 'decelerating/high-MoS draft must be routed to 折价待排雷')
+})
+
+test('Anti-overfitting v2: CN receivables spread, CIP pulse, payout haircut, forward EPS cliff & rankPassed cap', () => {
+  const cnMain = [2025, 2024, 2023, 2022, 2021].map((yr, i) => ({
+    REPORT_DATE: `${yr}-12-31`,
+    PARENTNETPROFIT: 2e9,
+    TOTALOPERATEREVE: (20 - i * 0.4) * 1e9,
+    BPS: 15,
+    EPSJB: 2,
+    ROEJQ: 14,
+    ROIC: 13,
+  }))
+  const cnBal = [
+    {
+      REPORT_DATE: '2025-12-31',
+      SHARE_CAPITAL: 1e9,
+      MONETARYFUNDS: 4e9,
+      TOTAL_PARENT_EQUITY: 15e9,
+      ACCOUNTS_RECE: 4.5e9,
+      INVENTORY: 2e9,
+      CIP: 2.0e9,
+      FIXED_ASSET: 6.0e9,
+    },
+    {
+      REPORT_DATE: '2024-12-31',
+      SHARE_CAPITAL: 1e9,
+      MONETARYFUNDS: 4e9,
+      TOTAL_PARENT_EQUITY: 14e9,
+      ACCOUNTS_RECE: 3.0e9,
+      INVENTORY: 1.9e9,
+      CIP: 1.0e9,
+      FIXED_ASSET: 5.8e9,
+    },
+  ]
+  const cnInc = [2025, 2024, 2023, 2022, 2021].map((yr, i) => ({
+    REPORT_DATE: `${yr}-12-31`,
+    TOTAL_OPERATE_INCOME: (20 - i * 0.4) * 1e9,
+    OPERATE_PROFIT: 2.5e9,
+    FE_INTEREST_EXPENSE: 0.1e9,
+    TOTAL_PROFIT: 2.5e9,
+    INCOME_TAX: 0.4e9,
+    PARENT_NETPROFIT: 2.0e9,
+  }))
+  const cnCf = [2025, 2024, 2023, 2022, 2021].map((yr) => ({
+    REPORT_DATE: `${yr}-12-31`,
+    NETCASH_OPERATE: 2.5e9,
+    CONSTRUCT_LONG_ASSET: 0.5e9,
+    ASSIGN_DIVIDEND_PORFIT: 0.4e9,
+  }))
+  const cnSnap = cnSnapshot('600888.SH', 22, cnMain, cnBal, cnInc, cnCf, 22)!
+  assert.ok(cnSnap.ar_vs_rev_spread_pct! > 40)
+  assert.ok(cnSnap.cip_to_ppe_pct! > 30 && cnSnap.cip_yoy_pct! >= 100)
+  assert.ok(cnSnap.cum_fcf_to_ni_pct! >= 90)
+  assert.ok(cnSnap.red_flags.some((f) => f.includes('应收增速高于营收')))
+  assert.ok(cnSnap.red_flags.some((f) => f.includes('在建工程脉冲')))
+
+  // Retained FCF payout haircut & forward EPS cliff
+  const lowPay = buildTarget({ ...cnSnap, shareholder_payout_pct: 15 }, 'LowPayout', 'Industrials', fallbackMacro)
+  const highPay = buildTarget({ ...cnSnap, shareholder_payout_pct: 95 }, 'HighPayout', 'Industrials', fallbackMacro)
+  assert.ok(lowPay.model_type === 'fcff_dcf' && highPay.model_type === 'fcff_dcf')
+  assert.ok(lowPay.dist_oe0 < highPay.dist_oe0)
+
+  const fwdCliff = buildTarget({ ...cnSnap, forward_eps_vs_ttm_pct: -25 }, 'FwdCliff', 'Industrials', fallbackMacro)
+  assert.ok(fwdCliff.model_type === 'fcff_dcf')
+  assert.ok(fwdCliff.scenarios.base.ebit_margins[0] < highPay.scenarios.base.ebit_margins[0])
+
+  // rankPassed puts clean compounder ahead of extreme-MoS 折价待排雷, and caps MoS at 30%
+  const rows = [
+    { symbol: 'TRAP', draft_verdict: '折价待排雷', mos_pct: 62, zero_growth_mos_pct: -10, triage_score: 12, fcf_ex_sbc_yield_pct: 8 },
+    { symbol: 'CLEAN', draft_verdict: '初估值得精算', mos_pct: 22, zero_growth_mos_pct: 12, triage_score: 25, fcf_ex_sbc_yield_pct: 7 },
+    { symbol: 'FLOOR', draft_verdict: '初估值得精算', mos_pct: 32, zero_growth_mos_pct: 18, triage_score: 24, fcf_ex_sbc_yield_pct: 7 },
+    { symbol: 'NOFLOOR', draft_verdict: '初估值得精算', mos_pct: 48, zero_growth_mos_pct: -5, triage_score: 24, fcf_ex_sbc_yield_pct: 7 },
+  ] as ScanRow[]
+  rankPassed(rows)
+  assert.equal(rows[0].symbol, 'FLOOR', 'capped MoS 30% tie breaks by stronger zero-growth physical floor')
+  assert.equal(rows[1].symbol, 'NOFLOOR')
+  assert.equal(rows[2].symbol, 'CLEAN')
+  assert.equal(rows[3].symbol, 'TRAP', 'overfit 折价待排雷 never jumps ahead of clean 初估值得精算')
 })

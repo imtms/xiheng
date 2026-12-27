@@ -1,5 +1,5 @@
 {
-  "version": "1.0",
+  "version": "2.0",
   "universe": {
     "cn_indices": [
       { "code": "000510", "name": "中证A500" },
@@ -37,11 +37,18 @@
     "ideal_net_debt_to_ebitda": 1.5,
     "min_interest_coverage": 8.0,
     "min_5y_fcf_to_ni_pct": 70.0,
+    "min_cum_fcf_to_ni_pct": 75.0,
     "max_sbc_to_rev_warn_pct": 5.0,
     "max_sbc_to_rev_veto_pct": 8.0,
     "max_cn_goodwill_to_equity_pct": 35.0,
     "max_rd_cap_ratio_warn_pct": 15.0,
-    "min_nci_profit_share_economic_flag_pct": 5.0
+    "min_nci_profit_share_economic_flag_pct": 5.0,
+    "max_ar_vs_rev_spread_pct": 20.0,
+    "max_inv_vs_rev_spread_pct": 15.0,
+    "max_cip_to_ppe_warn_pct": 25.0,
+    "max_cip_yoy_warn_pct": 50.0,
+    "max_auto_mos_sanity_pct": 35.0,
+    "retained_fcf_haircut": 0.7
   },
   "two_gate_policy": {
     "gate1_starter": {

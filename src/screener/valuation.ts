@@ -49,6 +49,14 @@ function enterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s: FCFF, dat
     b.post_bs_outflow
   return Math.max(0, equity) / b.diluted_shares
 }
+function zeroGrowthEnterprise(t: Extract<Target, { model_type: 'fcff_dcf' }>, s: FCFF, date: string) {
+  const zeroS: FCFF = {
+    ...s,
+    g: 0,
+    rev_growths: Array.from({ length: 10 }, () => 0),
+  }
+  return enterprise(t, zeroS, date)
+}
 function implied10yRevCagr(
   t: Extract<Target, { model_type: 'fcff_dcf' }>,
   price: number,
@@ -247,12 +255,27 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
       ? (t.oe_params.probabilities ?? [25, 55, 20])
       : [t.scenarios.bear.prob, t.scenarios.base.prob, t.scenarios.bull.prob]
   const notes = t.analysis_notes,
-    risks = notes.filter((n) => /预警|周期|L2/.test(n))
+    risks = notes.filter((n) => /预警|周期|L2|反过拟合|资本配置摩擦/.test(n))
+  const maxAutoMos = policy.stage1_forensic_rules.max_auto_mos_sanity_pct ?? 35
+  const overfit_warnings: string[] = []
+  if (evidence_tier === 'auto_screen' && mos > maxAutoMos)
+    overfit_warnings.push(
+      `自动初估折价超 ${maxAutoMos}%（MoS ${round(mos)}%），警惕后视镜过拟合、一次性收益或前瞻下修`,
+    )
+  for (const note of notes) {
+    if (/反过拟合|失速|在建工程脉冲|应收增速|存货增速|前瞻一致预期|资本配置摩擦/.test(note))
+      overfit_warnings.push(note)
+  }
+  const zeroGrowthRaw =
+    t.model_type === 'fcff_dcf' ? zeroGrowthEnterprise(t, t.scenarios.base, date) : null
+  const zero_growth_val = zeroGrowthRaw != null && Number.isFinite(zeroGrowthRaw) ? round(zeroGrowthRaw) : null
+  const zero_growth_mos_pct =
+    zero_growth_val != null && zero_growth_val > 0 ? round((1 - price / zero_growth_val) * 100) : null
   const verdict =
     t.ai_wall === 'L3'
       ? '初估否决(L3)'
       : round(mos) >= -5 && round(irr) >= 9
-        ? t.ai_wall === 'L2' || notes.some((n) => n.includes('周期'))
+        ? t.ai_wall === 'L2' || notes.some((n) => n.includes('周期')) || overfit_warnings.length > 0
           ? '折价待排雷'
           : '初估值得精算'
         : round(mos) >= -20
@@ -278,6 +301,9 @@ export function evaluate(t: Target, price: number, macro = fallbackMacro, date =
     bear_val: round(p.bear),
     base_val: round(base),
     bull_val: round(p.bull),
+    zero_growth_val,
+    zero_growth_mos_pct,
+    overfit_warnings,
     valuation_date: date,
     from_published: !!published,
     pw_val:

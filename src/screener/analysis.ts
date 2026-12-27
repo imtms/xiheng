@@ -1,4 +1,4 @@
-import { now, round, clamp, ticker, type Sentinel, type Macro, type Target } from './model.js'
+import { now, round, clamp, ticker, policy, type Sentinel, type Macro, type Target } from './model.js'
 import { peak, type Snapshot } from './financials.js'
 
 const factors: Record<string, string> = {
@@ -155,6 +155,16 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       pos_ni_years: s.pos_ni_years,
       ev_ebit: s.ev_ebit,
       nd_ebitda: leverage,
+      recent_rev_yoy_pct: s.recent_rev_yoy_pct ?? null,
+      opm_trend_pp: s.opm_trend_pp ?? null,
+      cum_fcf_to_ni_pct: s.cum_fcf_to_ni_pct ?? null,
+      avg_capex_pct: s.avg_capex_pct ?? null,
+      shareholder_payout_pct: s.shareholder_payout_pct ?? null,
+      ar_vs_rev_spread_pct: s.ar_vs_rev_spread_pct ?? null,
+      inv_vs_rev_spread_pct: s.inv_vs_rev_spread_pct ?? null,
+      cip_to_ppe_pct: s.cip_to_ppe_pct ?? null,
+      cip_yoy_pct: s.cip_yoy_pct ?? null,
+      forward_eps_vs_ttm_pct: s.forward_eps_vs_ttm_pct ?? null,
       ...(us && 'sbc_pct' in s
         ? { sbc_pct: s.sbc_pct }
         : 'bps' in s && typeof s.bps === 'number'
@@ -203,11 +213,14 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         },
       }
     }
-    const rote1 = us ? rate(raw * 0.9, 0.11, 0.21) : rate(Math.min(latest, normal) * 0.96, 0.08, 0.165)
-    const rote2 = us ? rate(rote1 - 0.012, 0.1, 0.19) : rate(rote1 - 0.01, 0.075, 0.15)
-    const rotet = us ? rate(rote2 - 0.012, 0.095, 0.175) : rate(rote2 - 0.008, 0.07, 0.135)
-    const g1 = us ? rate(rote1 * 0.35, 0.04, 0.07) : rate(rote1 * 0.5, 0.035, 0.075),
-      g2 = us ? rate(g1 * 0.8, 0.03, 0.055) : rate(g1 * 0.78, 0.025, 0.055)
+    const roeSlip = latest < normal - 0.01
+    const rote1 = us
+      ? rate(raw * (roeSlip ? 0.85 : 0.9), 0.11, 0.2)
+      : rate(Math.min(latest, normal) * (roeSlip ? 0.92 : 0.96), 0.08, 0.155)
+    const rote2 = us ? rate(rote1 - 0.014, 0.1, 0.185) : rate(rote1 - 0.012, 0.075, 0.145)
+    const rotet = us ? rate(rote2 - 0.014, 0.095, 0.17) : rate(rote2 - 0.01, 0.07, 0.13)
+    const g1 = us ? rate(rote1 * 0.35, 0.035, 0.065) : rate(rote1 * 0.48, 0.03, 0.07)
+    const g2 = us ? rate(g1 * 0.8, 0.025, 0.05) : rate(g1 * 0.78, 0.025, 0.05)
     notes.push(
       `按普通股超额收益估值，资本 ${equity}B，基准回报率 ${round(rote1 * 100)}% 收敛至 ${round(rotet * 100)}%。`,
     )
@@ -302,40 +315,68 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   const mid = s.med_5y_rev_b
   let margin = raw
   if (median != null) {
-    if (cycle) {
+    if (cycle || s.is_peak_cycle || raw - median >= 4) {
       margin = Math.min(raw, Math.max(median, 1))
-      if (mid && mid > 0 && s.ttm_vs_5y_rev_ratio > 1.25) {
+      if (cycle && mid && mid > 0 && s.ttm_vs_5y_rev_ratio > 1.25) {
         rev = round(0.45 * rev + 0.55 * mid)
         notes.push(`中周期营收回归，TTM ${s.rev_b}B 调整为 ${rev}B。`)
       }
-    } else if (raw > median) margin = round(0.55 * raw + 0.45 * median)
+    } else if (raw > median) margin = round(0.35 * raw + 0.65 * median, 2)
     else if (raw < median - 2 && quality >= 16 && s.pos_ni_years >= 5)
       notes.push(
-        `疑似短期利润率低谷（TTM ${raw}% 低于 5Y 中位 ${median}%），自动估值偏保守，可在控制台试算 5Y 中位利润率 (${median}%)。`,
+        `疑似短期利润率低谷（TTM ${raw}% 低于多周期中位 ${median}%），自动估值偏保守，可在控制台试算中位利润率 (${median}%)。`,
       )
   }
   if (margin < raw - 0.5) notes.push(`中周期利润率回归，EBIT 率由 ${raw}% 下调至 ${margin}%。`)
+  if (s.opm_trend_pp != null && s.opm_trend_pp <= -1.5) {
+    const slide = Math.max(-2.5, round(s.opm_trend_pp * 0.4, 2))
+    margin = Math.max(0.5, round(margin + slide, 2))
+    notes.push(`反过拟合 · 盈利边际下滑（${s.opm_trend_pp}pp），常态 EBIT 率延续衰减至 ${margin}%。`)
+  }
+  if (s.forward_eps_vs_ttm_pct != null && s.forward_eps_vs_ttm_pct <= -15) {
+    const fwdFactor = clamp(1 + (s.forward_eps_vs_ttm_pct / 100) * 0.5, 0.7, 0.95)
+    margin = Math.max(0.5, round(margin * fwdFactor, 2))
+    notes.push(`反过拟合 · 前瞻一致预期盈利下修（${s.forward_eps_vs_ttm_pct}%），下调常态 EBIT 率至 ${margin}%。`)
+  }
+
   const sbc = us && 'sbc_pct' in s ? s.sbc_pct : 0
   // Lower clamp relaxed from 4% to 0.5% so low-margin distributors (e.g. COR/MCK 1.2%~1.5%) are not inflated 3x.
   const opm = clamp((margin - sbc * 0.85) / 100, 0.005, 0.72),
     hist = s.rev_cagr_pct
-  const y1 = cycle
-    ? clamp(((hist || 3.5) / 100) * 0.4, 0.02, 0.048)
-    : hist != null
-      ? clamp((hist / 100) * 0.65, 0.025, 0.095)
-      : 0.048
-  const y10 = cycle ? clamp(y1 * 0.65, 0.02, 0.032) : hist != null ? clamp(y1 * 0.48, 0.025, 0.042) : 0.028
-  const g = cycle || !us ? 0.025 : 0.0275
-  let cap = clamp((s.capex_pct || 3.5) / 100, 0.005, 0.22)
-  const da = us ? clamp((s.da_pct || 3) / 100, 0.005, 0.16) : clamp(cap * 0.68, 0.02, 0.095)
-  const maxCap = da + Math.max(0.02, y1 * 0.65)
-  if (cap > maxCap) {
-    cap = maxCap
-    notes.push(`资本开支按折旧与增长再投资归一化至 ${round(cap * 100)}%。`)
-  }
+  // Anti-overfitting v2: anchor Year-1 growth to min(recent YoY, damped historical CAGR); no forced +2.5% floor.
+  const histG = hist != null ? (hist / 100) * (cycle ? 0.4 : 0.6) : cycle ? 0.025 : 0.04
+  const recentG = s.recent_rev_yoy_pct != null ? s.recent_rev_yoy_pct / 100 : null
+  const rawY1 = recentG != null ? Math.min(recentG, histG) : histG
+  const y1 = cycle ? clamp(rawY1, -0.05, 0.045) : clamp(rawY1, -0.04, 0.075)
+  const y10 = cycle
+    ? clamp(Math.max(0.015, y1 * 0.65), 0.015, 0.03)
+    : clamp(Math.max(0.02, y1 * 0.5), 0.02, 0.038)
+  if (recentG != null && hist != null && recentG < histG - 0.02)
+    notes.push(
+      `反过拟合 · 近期营收减速（YoY ${s.recent_rev_yoy_pct}% vs 历史 CAGR ${hist}%），首年增速下修至 ${round(y1 * 100, 1)}%。`,
+    )
+  const g = cycle || !us ? 0.0225 : 0.025
+  // Anti-overfitting v2: never artificially cap heavy CapEx; take max(TTM, multi-year avg) + CIP wave pulse.
+  const cap = clamp(Math.max(s.capex_pct || 3.5, s.avg_capex_pct || 0) / 100, 0.005, 0.28)
+  const da = us ? clamp((s.da_pct || 3) / 100, 0.005, 0.16) : clamp(Math.min(cap, 0.12) * 0.68, 0.02, 0.095)
+  const v2Rules = policy.stage1_forensic_rules
+  const cipPulse =
+    s.cip_to_ppe_pct != null &&
+    s.cip_yoy_pct != null &&
+    s.cip_to_ppe_pct > (v2Rules.max_cip_to_ppe_warn_pct ?? 25) &&
+    s.cip_yoy_pct > (v2Rules.max_cip_yoy_warn_pct ?? 50)
+  if (cipPulse)
+    notes.push(`反过拟合 · 在建工程脉冲（占固资 ${s.cip_to_ppe_pct}% / +${s.cip_yoy_pct}%），前三年 CapEx 加计 +1.5%。`)
+  const baseCapexPath = Array.from({ length: 10 }, (_, i) =>
+    rate(cap + (cipPulse && i < 3 ? 0.015 : 0), 0.005, 0.3),
+  )
   const nwc = us ? 0.08 : 0.1
   const ronic = round(
-    clamp((((us && 'rotic_pct' in s ? s.rotic_pct : null) || s.roic_pct || 18) / 100) * 0.75, 0.13, cycle ? 0.2 : 0.32),
+    clamp(
+      (((us && 'rotic_pct' in s ? s.rotic_pct : null) || s.roic_pct || 18) / 100) * 0.7,
+      0.12,
+      cycle ? 0.18 : 0.25,
+    ),
     3,
   )
   const wacc = rate(
@@ -365,8 +406,22 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   }
   const scale = Math.min(1, ebit / Math.max((s.rev_b * Math.max(raw, 0.5)) / 100, 0.01)),
     fcf = s.fcf_ex_sbc_b
+  const retainedHaircut = v2Rules.retained_fcf_haircut ?? 0.7
+  const payoutEff =
+    s.shareholder_payout_pct != null
+      ? clamp(
+          s.shareholder_payout_pct / 100 + (1 - s.shareholder_payout_pct / 100) * retainedHaircut,
+          retainedHaircut,
+          1,
+        )
+      : 1
+  if (s.shareholder_payout_pct != null && s.shareholder_payout_pct < 50)
+    notes.push(
+      `资本配置摩擦 · 近三年股东真实分配率 ${s.shareholder_payout_pct}%，留存自由现金按 ${round(retainedHaircut * 100)}% 折价。`,
+    )
   const dist = round(
-    fcf && fcf > 0 ? (ni > 0 ? Math.min(fcf, ni * 1.1) : fcf) * scale : Math.max(nopat * 0.78, 0.01),
+    (fcf && fcf > 0 ? (ni > 0 ? Math.min(fcf, ni * 1.1) : fcf) * scale : Math.max(nopat * 0.78, 0.01)) *
+      payoutEff,
     3,
   )
   const standardLabel = us
@@ -377,10 +432,20 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
       ? 'HKFRS'
       : 'CAS'
   notes.push(
-    `${standardLabel} · 常态 EBIT 率 ${round(opm * 100)}% · ${us ? 'SBC 占营收 ' + sbc + '%' : '筹资利息 ' + ('cas_interest_b' in s ? s.cas_interest_b : 0) + 'B'} · WACC ${round(wacc * 100)}%。`,
+    `${standardLabel} · 常态 EBIT 率 ${round(opm * 100)}% · ${us ? 'SBC 占营收 ' + sbc + '%' : '筹资利息 ' + ('cas_interest_b' in s ? s.cas_interest_b : 0) + 'B'} · WACC ${round(wacc * 100)}%（含第3/7年双周期消化）。`,
   )
-  const growth = series(y1, y10),
-    margins = series(opm, clamp(opm * (cycle ? 0.98 : 1.01), 0.005, 0.73))
+  // Anti-overfitting v2: embed two explicit cycle digestion years (Year 3 & Year 7) & forbid auto margin expansion.
+  const growth = series(y1, y10).map((v, i) =>
+    i === 2 || i === 6
+      ? rate(cycle ? Math.min(v - 0.04, -0.03) : Math.min(v - 0.03, 0), -0.05, 0.06)
+      : v,
+  )
+  const endOpm = clamp(opm * (cycle ? 0.96 : 0.985), 0.005, 0.72)
+  const margins = series(opm, endOpm).map((m, i) =>
+    i === 2 || i === 6
+      ? rate(Math.max(0.005, m - (cycle ? Math.min(0.03, m * 0.18) : Math.min(0.015, m * 0.08))), 0.005, 0.72)
+      : m,
+  )
   const bearMargin =
     opm < 0.04
       ? Math.max(0.005, opm * 0.75)
@@ -391,7 +456,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
   // In cyclical downturns, CapEx scales down toward maintenance D&A rather than staying rigidly elevated.
   const bearCapex = cycle
     ? Math.max(0.008, Math.min(cap, Math.max(da * 0.9, cap * 0.75)))
-    : Math.min(0.22, cap + 0.004)
+    : Math.min(0.28, cap + 0.004)
   signal(
     'opm',
     '主业营业利润率',
@@ -431,7 +496,7 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
     model_type: 'fcff_dcf',
     base_rev: round(rev, 3),
     dist_oe0: dist,
-    fixed_g10: rate((y1 + y10) * 0.5, 0.022, 0.068),
+    fixed_g10: rate((y1 + y10) * 0.5, 0.01, 0.06),
     bridge: {
       bs_date,
       cash: s.cash_b,
@@ -454,18 +519,18 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         dnwc_pct: nwc,
         rev_growths: growth,
         ebit_margins: margins,
-        capex_pcts: series(cap),
+        capex_pcts: baseCapexPath,
       },
       bear: {
         prob: 25,
         wacc: rate(wacc + 0.006),
         ke: rate(ke + 0.006),
-        g: rate(g - 0.0075, 0.018),
-        ronic: round(Math.max(0.14, ronic - 0.05), 3),
+        g: rate(g - 0.0075, 0.015),
+        ronic: round(Math.max(0.12, ronic - 0.05), 3),
         tax: rate(tax + 0.01, 0, 0.3),
         da_pct: rate(da),
         dnwc_pct: rate(nwc + 0.02),
-        rev_growths: growth.map((v) => rate(v - 0.022, 0)),
+        rev_growths: growth.map((v) => rate(v - 0.022, -0.05)),
         ebit_margins: series(bearMargin),
         capex_pcts: series(bearCapex),
       },
@@ -474,13 +539,13 @@ export function buildTarget(s: Snapshot, name: string, sector: string, macro: Ma
         wacc: rate(wacc - 0.004, 0.084),
         ke: rate(ke - 0.004, 0.086),
         g: rate(g + 0.003),
-        ronic: round(Math.min(0.4, ronic + 0.04), 3),
+        ronic: round(Math.min(0.32, ronic + 0.04), 3),
         tax: rate(tax - 0.005, 0.12),
         da_pct: rate(da),
         dnwc_pct: rate(nwc - 0.02, 0.04),
-        rev_growths: growth.map((v) => rate(v + 0.018, 0, 0.12)),
-        ebit_margins: margins.map((v) => rate(v + 0.016, 0, 0.75)),
-        capex_pcts: series(Math.max(0.005, cap - 0.003)),
+        rev_growths: growth.map((v) => rate(v + 0.018, -0.02, 0.1)),
+        ebit_margins: margins.map((v) => rate(v + 0.014, 0, 0.75)),
+        capex_pcts: baseCapexPath.map((c) => rate(Math.max(0.005, c - 0.003), 0.005, 0.3)),
       },
     },
   }

@@ -315,6 +315,14 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
               ? ([
                   ['初估结论', (r) => r.draft_verdict || '—', (r) => r.draft_verdict],
                   [
+                    '零增长底',
+                    (r) =>
+                      r.zero_growth_val != null
+                        ? `${num(r.zero_growth_val)} (${pct(r.zero_growth_mos_pct)})`
+                        : '—',
+                    (r) => r.zero_growth_mos_pct,
+                  ],
+                  [
                     '隐含 10Y 增速',
                     (r) => (r.implied_rev_bound || '') + pct(r.implied_10y_rev_cagr_pct),
                     (r) => r.implied_10y_rev_cagr_pct,
@@ -355,7 +363,7 @@ export function Scanner({ launch, queue, existing, open, add, busy, onMonitor, c
                   </summary>
                   {r.valuation_error && <p>{r.valuation_error}</p>}
                   {r.report_end} · {r.indices.join(' / ')}
-                  {[...r.fail_reasons, ...r.warnings].map((s, i) => (
+                  {[...r.fail_reasons, ...r.warnings, ...(r.overfit_warnings || [])].map((s, i) => (
                     <p key={i}>{s}</p>
                   ))}
                 </details>

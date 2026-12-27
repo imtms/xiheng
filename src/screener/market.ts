@@ -399,19 +399,46 @@ export async function financials(
   }
 
   // Two-stage CN fetch: pull MAINFINADATA first; during scan(), skip 3 statements if Stage 0 already rejects.
-  const main = await report('MAINFINADATA', 24)
+  const main = await report('MAINFINADATA', 32)
   if (!main.length) return null
   if (opts.quickCn) {
     const quick = cnQuickStage0(symbol, quote.price, main, quote.total_mcap_b, opts.meta)
     if (!quick.pass && quick.snapshot) return quick.snapshot
   }
   const [balance, income, cashFlow] = await Promise.all([
-    report('GBALANCE', 4),
-    report('GINCOME', 24),
-    report('GCASHFLOW', 8),
+    report('GBALANCE', 12),
+    report('GINCOME', 32),
+    report('GCASHFLOW', 32),
   ])
   save(cacheFile, [main, balance, income, cashFlow])
   return cnSnapshot(symbol, quote.price, main, balance, income, cashFlow, quote.total_mcap_b, opts.meta)
+}
+
+async function forwardEpsCheck(symbol: string, refresh = false): Promise<number | null> {
+  const id = ticker(symbol)
+  if (id.market !== 'US') return null
+  const cacheFile = `cache/fwd_${id.symbol}.json`
+  const cached = refresh ? null : read<{ diff_pct: number | null } | null>(cacheFile, null, 24)
+  if (cached) return cached.diff_pct
+  try {
+    const ySym = toYahooTicker(id.symbol)
+    const summary = await yahooClient.quoteSummary(ySym, { modules: ['defaultKeyStatistics'] })
+    const ks = summary.defaultKeyStatistics
+    const trailing = ks?.trailingEps
+    const forward = ks?.forwardEps
+    const diff_pct =
+      typeof trailing === 'number' &&
+      typeof forward === 'number' &&
+      Number.isFinite(trailing) &&
+      Number.isFinite(forward) &&
+      trailing > 0
+        ? round(((forward - trailing) / trailing) * 100, 1)
+        : null
+    save(cacheFile, { diff_pct })
+    return diff_pct
+  } catch {
+    return null
+  }
 }
 
 type AutoValuation = {
@@ -429,8 +456,12 @@ type AutoValuation = {
     strict_perp_irr_pct?: number | null
   }
   base_val?: number | null
+  zero_growth_val?: number | null
+  zero_growth_mos_pct?: number | null
+  overfit_warnings?: string[]
   mos_pct?: number | null
   strict_perp_irr_pct?: number | null
+  fixed_mult_irr_pct?: number | null
   implied_10y_rev_cagr_pct?: number | null
   draft_verdict?: string
   business_type?: string
@@ -466,9 +497,13 @@ export function scanFigures(row: ScanRow, macro: Macro, at: string): AutoValuati
       model_type: ev.model_type,
       valuation_date: ev.valuation_date,
       base_val: ev.base_val,
+      zero_growth_val: ev.zero_growth_val,
+      zero_growth_mos_pct: ev.zero_growth_mos_pct,
+      overfit_warnings: ev.overfit_warnings,
       pw_val: ev.pw_val,
       mos_pct: ev.mos_pct,
       strict_perp_irr_pct: ev.strict_perp_irr_pct,
+      fixed_mult_irr_pct: ev.fixed_mult_irr_pct,
       irr_bound: ev.irr_bound,
       implied_10y_rev_cagr_pct: ev.implied_10y_rev_cagr_pct,
       implied_rev_bound: ev.implied_rev_bound,
@@ -537,7 +572,13 @@ export async function scan(
           meta: { name: item.name || q.name, sector: item.sector },
         })
         if (snap) {
-          const screened = screen(snap, { strict })
+          let screened = screen(snap, { strict })
+          if (screened.passed && item.market === 'US') {
+            const fwdDiff = await forwardEpsCheck(item.symbol, refresh)
+            if (fwdDiff != null) {
+              screened = screen({ ...snap, forward_eps_vs_ttm_pct: fwdDiff }, { strict })
+            }
+          }
           const name = item.name || q.name || item.symbol
           const row: ScanRow = {
             ...screened,
@@ -581,10 +622,13 @@ export async function scan(
 export function rankPassed(rows: ScanRow[]) {
   const verdictRank = (v?: string) =>
     v === '初估值得精算' ? 0 : v === '折价待排雷' ? 1 : v === '待附注复核' ? 2 : 3
+  // Anti-overfitting v2: cap MoS contribution at 30% so extreme falling-knife overfits never beat clean compounders.
+  const cappedMos = (r: ScanRow) => Math.min(r.mos_pct ?? -999, 30)
   return rows.sort(
     (a, b) =>
       verdictRank(a.draft_verdict) - verdictRank(b.draft_verdict) ||
-      (b.mos_pct ?? -999) - (a.mos_pct ?? -999) ||
+      cappedMos(b) - cappedMos(a) ||
+      (b.zero_growth_mos_pct ?? -999) - (a.zero_growth_mos_pct ?? -999) ||
       b.triage_score - a.triage_score ||
       (b.fcf_ex_sbc_yield_pct ?? -99) - (a.fcf_ex_sbc_yield_pct ?? -99),
   )
