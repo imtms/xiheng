@@ -4,6 +4,7 @@ import cn from './config/watchlist/cn_core.json' with { type: 'json' }
 import us from './config/watchlist/us_core.json' with { type: 'json' }
 import {
   targetSchema,
+  symbolKey,
   macroSchema,
   quoteSchema,
   policy,
@@ -22,7 +23,13 @@ export const presets = [...cn, ...us].map((t) =>
 export const stateSchema = z.object({
   version: z.literal(1),
   revision: z.number().int().nonnegative(),
-  custom: z.array(targetSchema),
+  custom: z
+    .array(targetSchema)
+    .refine(
+      (items) => new Set(items.map((t) => symbolKey(t.symbol))).size === items.length,
+      '研究库存在重复证券代码',
+    ),
+  removedSymbols: z.array(z.string()).optional(),
   watches: z.record(z.string(), watchSchema).optional(),
   macro: macroSchema,
   quotes: z.record(z.string(), quoteSchema),
@@ -128,8 +135,17 @@ export type MonitorOptions = {
   ratings?: Record<string, ExternalRating>
   manifestDates?: Record<string, string>
 }
+// Scan snapshots expire even when the application stays open or no refresh succeeds.
+export function isHistorical(q: Quote, time = Date.now()) {
+  if (q.historical || q.via === 'report') return true
+  if (q.via !== 'scan') return false
+  if (!q.as_of) return true
+  const at = q.as_of.replace(' ', 'T')
+  const age = time - Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(at) ? at : at + '+08:00')
+  return !(age >= 0 && age < 86400000)
+}
 export function valuationDate(t: Target, q: Quote | undefined, generated: string) {
-  if (q?.historical && q.via !== 'scan' && t.report_date) return t.report_date
+  if (q && isHistorical(q) && (!q.via || q.via === 'report') && t.report_date) return t.report_date
   return (q?.as_of || generated || now()).slice(0, 10)
 }
 export function newerReport(t: Target, latest?: string) {
@@ -154,7 +170,7 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
         price_date: q.as_of || (!q.historical ? state.generated_at : undefined),
         quote_source: q.via,
         change_pct: q.change_pct,
-        historical: !!q.historical,
+        historical: isHistorical(q),
         report_updated,
         latest_report_date: latestReportDate || undefined,
       },
@@ -178,13 +194,16 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
   const ah_arbitrage = members.flatMap((t) => {
     const a = state.quotes[t.quote_code],
       h = t.ah_pair_code && state.quotes[t.ah_pair_code]
-    return a && h ? [compareAH(t, a.price, h.price, state.macro.hkd_cny)] : []
+    return a && h && !isHistorical(a) && !isHistorical(h)
+      ? [compareAH(t, a.price, h.price, state.macro.hkd_cny)]
+      : []
   })
   return {
     ranked,
     versions_checked: opts?.manifestDates !== undefined,
     draft_ranked: rank('draft'),
-    factor_audit: audit(ranked),
+    factor_audit: audit(ranked.filter((r) => !r.historical)),
+    removedSymbols: state.removedSymbols ?? [],
     researchSymbols: members.map((t) => t.symbol),
     sentinels: observations.filter((s) => s.status !== '已暂停'),
     observations,

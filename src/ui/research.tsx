@@ -246,13 +246,17 @@ export function Research({
       remove &&
       !confirm(
         t.overrides_preset
-          ? '放弃自定义校准并恢复预置参数？'
-          : '移除此标的及其私人观察记录？析衡原报告会保留。',
+          ? '放弃自定义校准并恢复预置参数？当前研究阶段不变。'
+          : '移除此标的及其私人观察记录？原报告会保留，批量同步将跳过它，可手动重新带入。',
       )
     )
       return
-    if (verified && status === 'draft' && !confirm('退回候选后停止跟踪证伪，保留观察条件和历史记录。继续吗？')) return
-    if (status === 'verified' && !confirm('确认已核验财报、护城河与风险假设？将以真实行情保存，纳入终审监控并启用未暂停的观察条件。'))
+    if (verified && status === 'draft' && !confirm('退回候选后停止跟踪证伪，保留观察条件和历史记录。继续吗？'))
+      return
+    if (
+      status === 'verified' &&
+      !confirm('确认已核验财报、护城河与风险假设？将以真实行情保存，纳入终审监控并启用未暂停的观察条件。')
+    )
       return
     setBusy(true)
     try {
@@ -319,8 +323,8 @@ export function Research({
           )}
           {quote.historical && (
             <p className="callout watch">
-              历史价格 · {priceDay(quote.as_of) || '日期未知'}
-              。请保存草稿并刷新行情后再转入终审。
+              历史价格 · {priceDay(quote.as_of) || '日期未知'}。
+              {verified ? '请刷新行情后再保存终审。' : '请保存草稿并刷新行情后再转入终审。'}
             </p>
           )}
           {step === 0 ? (

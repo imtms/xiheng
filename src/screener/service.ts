@@ -13,6 +13,8 @@ import {
 import { read, save, stateDir } from './storage.js'
 import {
   initial,
+  isHistorical,
+  presets,
   monitor,
   targets,
   stateSchema,
@@ -79,13 +81,45 @@ function acquireLock(lock: string) {
   throw new Conflict('工作台正在写入，请稍后刷新重试')
 }
 
-export function commit(state: State, expected: number, opts?: MonitorOptions) {
+type Transition = { symbol: string; status: Target['review_status'] | 'remove' } | 'initial-import'
+
+// Only an explicit review action may change an existing stage. Automatic writers can add drafts.
+function checkTransition(before: State, after: State, action?: Transition) {
+  if (action === 'initial-import') {
+    if (before.revision || before.custom.length) throw new Conflict('工作台已有记录，不可重复迁移')
+    return
+  }
+  const previous = targets(before)
+  const next = targets(after)
+  for (const [symbol, prior] of previous) {
+    const target = next.get(symbol)
+    if (target?.review_status === prior.review_status) continue
+    if (action?.symbol !== symbol || action.status !== (target?.review_status ?? 'remove'))
+      throw new Conflict('标的阶段发生变化，请重新核对 ' + symbol)
+  }
+  for (const [symbol, t] of next) {
+    if (!previous.has(symbol) && t.review_status !== 'draft') throw Error('新研究必须先进入候选')
+  }
+  if (action && next.get(action.symbol)?.review_status === 'verified')
+    invalidateWatch(after, action.symbol, after.revision)
+}
+
+function invalidateWatch(state: State, symbol: string, revision: number) {
+  state.watches ??= {}
+  const book = (state.watches[symbol] ??= { ideas: [] })
+  book.revision = revision
+}
+
+export function commit(state: State, expected: number, opts?: MonitorOptions, action?: Transition) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const lock = stateDir + '/.write'
   acquireLock(lock)
   try {
-    if (load().revision !== expected) throw new Conflict('数据已更新，请刷新后重试')
+    const current = load()
+    if (state.revision !== expected || current.revision !== expected)
+      throw new Conflict('数据已更新，请刷新后重试')
     const next = stateSchema.parse({ ...state, revision: expected + 1 })
+    checkTransition(current, next, action)
     const report = monitor(next, undefined, opts ?? { ratings: loadExternalRatings() })
     save('portfolio.json', next)
     return report
@@ -165,7 +199,7 @@ export async function sources(raw: string, state = load()) {
           scanAt: target.scan_at,
           reportDate: target.report_date,
           edited: !!(target.lab || target.edited),
-          historical: !!quote.historical,
+          historical: isHistorical(quote),
         }
       : null
   return { symbol, scan, report, reportError, work }
@@ -188,7 +222,7 @@ export async function detail(symbol: string) {
     : undefined
   return {
     target,
-    quote,
+    quote: { ...quote, historical: isHistorical(quote) },
     macro: state.macro,
     date,
     revision: state.revision,
@@ -212,18 +246,25 @@ export function update(
   status: Target['review_status'] | 'remove',
   plan?: Plan,
 ) {
-  const s = load(),
-    t = find(s, symbol)
+  const s = load()
+  if (s.revision !== revision) throw new Conflict('工作台已更新，请重新打开标的')
+  const t = find(s, symbol)
   s.custom = s.custom.filter((c) => c.symbol !== t.symbol)
   if (status === 'remove') {
     if (t.source === 'preset') throw Error('预置标的不可移除')
-    if (!t.overrides_preset) {
-      delete s.quotes[t.quote_code]
+    const preset = presets.find((p) => p.symbol === t.symbol)
+    if (preset) {
+      // Resetting assumptions must not implicitly promote a demoted preset.
+      if (t.review_status === 'draft') s.custom.push({ ...preset, source: 'custom', review_status: 'draft' })
+    } else {
+      if (![...targets(s).values()].some((other) => other.ah_pair_code === t.quote_code))
+        delete s.quotes[t.quote_code]
       delete s.watches?.[t.symbol]
+      s.removedSymbols = [...new Set([...(s.removedSymbols ?? []), t.symbol])]
     }
   } else {
     const q = s.quotes[t.quote_code]
-    if (status === 'verified' && (!q || q.historical)) throw Error('请先刷新行情，再转入终审')
+    if (status === 'verified' && (!q || isHistorical(q))) throw Error('请先刷新行情，再转入终审')
     const next = applyPlan(t, changes, plan, s.macro)
     s.custom.push({
       ...next,
@@ -233,7 +274,7 @@ export function update(
       verified_at: status === 'verified' ? now() : undefined,
     })
   }
-  return commit(s, revision)
+  return commit(s, revision, undefined, { symbol: t.symbol, status })
 }
 export function latestScan(state = load()) {
   const sheet = read<Scan | null>('runs/latest_scan.json', null)
@@ -271,15 +312,13 @@ export function fromScan(row: ScanRow, sheet: Scan, state: State) {
   const target = scanTarget(row, sheet.macro || state.macro, sheet.generated_at)
   if (target.market === 'CN' && !target.ah_pair_code) target.ah_pair_code = lookupAhPair(target.symbol)
   if (row.external_rating) target.external_rating = row.external_rating
-  const at = sheet.generated_at.replace(' ', 'T')
-  const age = Date.now() - Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(at) ? at : at + '+08:00')
   const quote: Quote = {
     price: row.price,
     change_pct: 0,
-    historical: !(age >= 0 && age < 86400000),
     as_of: sheet.generated_at,
     via: 'scan',
   }
+  quote.historical = isHistorical(quote)
   return { target, quote }
 }
 export async function prepare(raw: string, source: 'report' | 'scan' | 'live', state = load()) {
@@ -340,7 +379,14 @@ export async function prepare(raw: string, source: 'report' | 'scan' | 'live', s
 }
 export function insert(state: State, target: Target, quote: Quote) {
   if (targets(state).has(target.symbol)) throw new Conflict('该标的已在工作台，请打开现有研究')
-  state.custom.push({ ...target, review_status: 'draft', source: 'custom', analyzed_at: now() })
+  state.removedSymbols = state.removedSymbols?.filter((s) => s !== target.symbol)
+  state.custom.push({
+    ...target,
+    review_status: 'draft',
+    verified_at: undefined,
+    source: 'custom',
+    analyzed_at: now(),
+  })
   state.quotes[target.quote_code] = quote
   return commit(state, state.revision)
 }
@@ -398,7 +444,13 @@ export async function refresh() {
   const missing = codes.filter((k) => !fetched[k])
   for (const code of missing) {
     const old = state.quotes[code]
-    if (old && !old.as_of && !old.historical) mergedQuotes[code] = { ...old, as_of: state.generated_at }
+    if (old && !old.historical)
+      mergedQuotes[code] = {
+        ...old,
+        historical: true,
+        via: old.via ?? 'market',
+        as_of: old.as_of || state.generated_at,
+      }
   }
   const warnings = [
     fx.warning,
@@ -452,20 +504,27 @@ export function addBatchFromScan(opts?: { symbols?: string[]; limit?: number }) 
   if (!sheet?.passed.length) throw Error('尚无可用的扫描结果，请先运行财务扫描')
   const existing = targets(state)
   const ratings = loadExternalRatings()
+  const removed = new Set(state.removedSymbols)
   const chosen = opts?.symbols?.length
     ? sheet.passed.filter(
         (r) => opts.symbols!.some((s) => symbolKey(s) === r.symbol) && !existing.has(r.symbol),
       )
     : sheet.passed
         .filter(
-          (r) => !existing.has(r.symbol) && (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
+          (r) =>
+            !existing.has(r.symbol) &&
+            !removed.has(r.symbol) &&
+            (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
         )
         .slice(0, Math.max(1, Math.min(20, opts?.limit ?? 5)))
   const added: string[] = []
   for (const row of chosen) {
     try {
       const { target, quote } = fromScan(row, sheet, state)
-      state.custom.push(target)
+      if (existing.has(target.symbol)) continue
+      existing.set(target.symbol, target)
+      removed.delete(target.symbol)
+      state.custom.push({ ...target, review_status: 'draft', source: 'custom', verified_at: undefined })
       state.quotes[target.quote_code] = quote
       added.push(target.symbol)
     } catch {
@@ -473,15 +532,17 @@ export function addBatchFromScan(opts?: { symbols?: string[]; limit?: number }) 
     }
   }
   if (!added.length) return { added: [], monitor: monitor(state, undefined, { ratings }) }
+  state.removedSymbols = [...removed]
   const report = commit(state, state.revision, { ratings })
   return { added, monitor: report }
 }
 
 // One-click sync a single target with the latest Xiheng strict DCF report, preserving memo, ratings, and review stage.
-export async function syncReport(rawSymbol: string, revision?: number) {
+export async function syncReport(rawSymbol: string, revision: number) {
   const state = load()
-  if (revision !== undefined && state.revision !== revision) throw new Conflict('工作台已更新，请重新打开标的')
+  if (state.revision !== revision) throw new Conflict('工作台已更新，请重新打开标的')
   const existing = find(state, rawSymbol)
+  if (!existing.report_symbol) throw new Conflict('当前研究未关联报告模型，请先对照来源')
   const item = await reportFor(existing.symbol)
   if (!item) throw Error('研究库未找到关联报告')
   const fresh = fromReport(item.report)
@@ -494,6 +555,8 @@ export async function syncReport(rawSymbol: string, revision?: number) {
       via: 'report' as const,
       as_of: item.report.company.updatedAt,
     }
+  if (existing.review_status === 'verified' && isHistorical(quote))
+    throw new Conflict('缺少有效行情，保留原终审记录，请刷新后再同步')
   const merged: Target = {
     ...fresh,
     ...(existing.lab || existing.edited
@@ -507,16 +570,17 @@ export async function syncReport(rawSymbol: string, revision?: number) {
     forensic_summary: existing.forensic_summary,
     financial_source: existing.financial_source,
     source: 'custom',
-    review_status: quote.historical ? 'draft' : existing.review_status,
+    review_status: existing.review_status,
     analyst_memo: existing.analyst_memo,
     ah_pair_code: existing.ah_pair_code || (fresh.market === 'CN' ? lookupAhPair(fresh.symbol) : undefined),
     external_rating: loadExternalRatings()[fresh.symbol] || existing.external_rating,
     analyzed_at: now(),
-    verified_at: !quote.historical && existing.review_status === 'verified' ? now() : undefined,
+    verified_at: existing.verified_at,
   }
   state.custom = state.custom.filter((c) => c.symbol !== existing.symbol)
   state.custom.push(existing.lab ? applyPlan(merged, {}, existing.lab.plan, state.macro) : merged)
   state.quotes[merged.quote_code] = quote
+  if (merged.review_status === 'verified') invalidateWatch(state, merged.symbol, state.revision + 1)
   const manifestDates = await manifestDateMap(state)
   return commit(state, state.revision, { ratings: loadExternalRatings(), manifestDates })
 }
@@ -525,6 +589,7 @@ export async function syncReport(rawSymbol: string, revision?: number) {
 export async function syncAllReports() {
   const state = load()
   const existingMap = targets(state)
+  const removed = new Set(state.removedSymbols)
   const manifest = await reportCatalog()
   const ratings = loadExternalRatings()
   const imported: string[] = []
@@ -539,6 +604,10 @@ export async function syncAllReports() {
     try {
       sym = ticker(listing.symbol).symbol
     } catch {
+      continue
+    }
+    if (removed.has(sym)) {
+      skipped.push(sym)
       continue
     }
     const existing = existingMap.get(sym)
@@ -624,7 +693,8 @@ export async function syncAllReports() {
     state.custom.push({
       ...item.target,
       source: 'custom',
-      review_status: q.historical ? 'draft' : item.target.review_status,
+      review_status: 'draft',
+      verified_at: undefined,
       analyzed_at: now(),
     })
     state.quotes[item.target.quote_code] = q

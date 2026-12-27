@@ -56,7 +56,7 @@ export function alerts(
   if (cfg.notify_on_gate_upgrade) {
     for (const gate of ['GATE_2_ADD_CORE', 'GATE_1_STARTER']) {
       const lines = report.ranked
-        .filter((r) => r.gate_status === gate && (force || previous.gates[r.symbol] !== gate))
+        .filter((r) => !r.historical && r.gate_status === gate && (force || previous.gates[r.symbol] !== gate))
         .map(
           (r) =>
             `${r.symbol} ${r.name} · ${r.currency} ${r.price} · MoS ${r.mos_pct}% · 永续 IRR ${r.strict_perp_irr_pct}% · 10Y IRR ${r.fixed_mult_irr_pct}%`,
@@ -70,7 +70,7 @@ export function alerts(
           ),
         )
     }
-    for (const r of report.ranked) next.gates[r.symbol] = r.gate_status
+    for (const r of report.ranked) if (!r.historical) next.gates[r.symbol] = r.gate_status
   }
   if (cfg.notify_on_sentinel_breach) {
     const lines = report.sentinels

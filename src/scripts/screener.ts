@@ -100,6 +100,7 @@ switch (command) {
       o.refresh,
       undefined,
       o.loose ? false : (policy.stage1_forensic_rules.strict_forensic_veto ?? true),
+      load().macro,
     )
     const lines = s.passed.map(
       (r) => `- ${r.symbol} ${r.name} · 评分 ${r.triage_score} · PE ${r.pe} · ${r.warnings.join('、')}`,
@@ -149,7 +150,7 @@ switch (command) {
       .map((t) => ({ symbol: t.symbol, name: t.name, nextReviewAt: t.nextReviewAt! }))
     const watchActions = m.observations.filter((s) => ['已触发', '待核实', '已到期'].includes(s.status))
     const buyZone = m.ranked.filter(
-      (r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER',
+      (r) => !r.historical && (r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER'),
     )
     const topScan = (scanData?.passed || []).filter((r) => r.draft_verdict === '初估值得精算').slice(0, 8)
     output(

@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { isValidSymbol, normalizeSymbol } from '../lib/symbol.js'
 import {
+  addTask,
   AnalysisAlreadyRunningError,
   deleteTarget,
   enqueueAnalysis,
@@ -10,7 +11,7 @@ import {
   pushPendingAnalyses,
   TargetDeletionUnavailableError,
 } from '../services/jobs.js'
-import { createTask, listPendingDeletions, listTasks } from '../services/tasks.js'
+import { listPendingDeletions, listTasks } from '../services/tasks.js'
 
 const router = Router()
 const symbolInput = z.object({ symbol: z.string().min(1).max(24) })
@@ -27,8 +28,13 @@ router.post('/targets', async (request, response) => {
     response.status(400).json({ error: '请输入有效证券代码，例如 AAPL、0700.HK 或 600519.SH。' })
     return
   }
-  const result = await createTask(symbol)
-  response.status(result.created ? 201 : 200).json(result)
+  try {
+    const result = await addTask(symbol)
+    response.status(result.created ? 201 : 200).json(result)
+  } catch (error) {
+    if (!(error instanceof AnalysisAlreadyRunningError)) throw error
+    response.status(409).json({ error: error.message })
+  }
 })
 
 router.post('/targets/:symbol/analyze', async (request, response) => {
@@ -38,9 +44,8 @@ router.post('/targets/:symbol/analyze', async (request, response) => {
     return
   }
 
-  const { task } = await createTask(symbol)
   try {
-    const run = await enqueueAnalysis(task.symbol)
+    const run = await enqueueAnalysis(symbol)
     response.status(202).json({ ok: true, run })
   } catch (error) {
     if (error instanceof AnalysisAlreadyRunningError) {

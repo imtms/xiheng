@@ -25,6 +25,7 @@ import type { Monitor } from '../screener/portfolio.js'
 export type Actions = {
   compare: Open
   existing: Set<string>
+  removed: Set<string>
   open: Open
   add: Add
   busy: boolean
@@ -33,6 +34,7 @@ export type Actions = {
 export function Library({
   reports,
   existing,
+  removed,
   open,
   add,
   busy,
@@ -42,7 +44,7 @@ export function Library({
   const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState('')
   const known = (r: Listing) => existing.has(symbolKey(r.symbol))
-  const unimportedCount = reports.filter((r) => !known(r) && convertible(r)).length
+  const unimportedCount = reports.filter((r) => !known(r) && !removed.has(r.key) && convertible(r)).length
   async function syncAll() {
     if (syncing) return
     setSyncing(true)
@@ -114,7 +116,7 @@ export function Library({
                 <button onClick={() => open(r.symbol)}>打开研究</button>
               ) : convertible(r) ? (
                 <button disabled={busy} onClick={() => add(r.symbol, 'report')}>
-                  带入候选
+                  {removed.has(r.key) ? '重新带入' : '带入候选'}
                 </button>
               ) : (
                 <small title="缺少可用严格 DCF 或暂不支持该市场">仅查阅</small>

@@ -100,7 +100,7 @@ function Notifications({ close }: { close: () => void }) {
 function App() {
   const [[view, title], setTitle] = useState(current)
   const [dark, setDark] = useState(() => localStorage.getItem('xh-theme') === 'dark'),
-    [data, setData] = useState<Monitor>(),
+    [data, setMonitor] = useState<Monitor>(),
     [admin, setAdmin] = useState<Admin>({ targets: [], pendingDeletions: [] }),
     [reports, setReports] = useState<Listing[]>([])
   const [notice, setNotice] = useState(''),
@@ -109,6 +109,11 @@ function App() {
     [symbol, setSymbol] = useState(''),
     [localError, setLocalError] = useState('')
   const autoRefreshed = useRef(false)
+  const reloadId = useRef(0)
+  function setData(next: Monitor) {
+    // A slow background request must never undo a more recent review in the UI.
+    setMonitor((prev) => (prev && prev.revision > next.revision ? prev : next))
+  }
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light'
     localStorage.setItem('xh-theme', dark ? 'dark' : 'light')
@@ -129,10 +134,12 @@ function App() {
       })
   }, [data])
   async function reload() {
+    const request = ++reloadId.current
     const [tasks, manifest] = await Promise.all([
       api<Admin>('admin/targets'),
       api<{ targets: Listing[] }>('reports'),
     ])
+    if (request !== reloadId.current) return
     setAdmin(tasks)
     setReports(manifest.targets)
   }
@@ -217,6 +224,7 @@ function App() {
   const props = {
     compare,
     existing,
+    removed: new Set(data?.removedSymbols),
     open,
     add,
     busy: !!busy,

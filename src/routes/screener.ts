@@ -72,7 +72,7 @@ router.post('/target/:symbol/sync-report', async (req, res) =>
   res.json(
     await syncReport(
       req.params.symbol,
-      z.strictObject({ revision: revision.optional() }).parse(req.body || {}).revision,
+      z.strictObject({ revision }).parse(req.body || {}).revision,
     ),
   ),
 )

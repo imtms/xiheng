@@ -94,7 +94,7 @@ const extras = files
 if (!option) {
   if (['portfolio.json', ...files].some((f) => existsSync(path.join(stateDir, f))))
     throw Error('目标已有私人数据，未覆盖')
-  commit(s, 0)
+  commit(s, 0, undefined, 'initial-import')
   for (const { f, data, mtime } of extras) {
     save(f, data)
     utimesSync(path.join(stateDir, f), mtime, mtime)

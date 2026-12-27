@@ -46,7 +46,7 @@ function snapshot(symbol: string) {
   const book: Book = state.watches?.[t.symbol] ?? { ideas: [] }
   const entries = entriesFor(t, book)
   const version = createHash('sha256')
-    .update(JSON.stringify([t.verified_at, entries, book.ideas, book.suggested]))
+    .update(JSON.stringify([book.revision, t.verified_at, entries, book.ideas, book.suggested]))
     .digest('hex')
   return { state, t, book, entries, version }
 }
@@ -74,6 +74,7 @@ export function watchView(symbol: string) {
 export type WatchView = ReturnType<typeof watchView>
 function write({ state, t, book }: Snapshot) {
   state.watches ??= {}
+  book.revision = state.revision + 1
   state.watches[t.symbol] = book
   commit(state, state.revision)
 }

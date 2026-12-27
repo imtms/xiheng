@@ -31,30 +31,44 @@ export interface AnalysisTask {
 type StoredAnalysisTask = Omit<
   AnalysisTask,
   'lastPublishedAt' | 'pendingPush' | 'nextReviewAt' | 'reviewReason' | 'reviewSource'
-> & Partial<Pick<
-  AnalysisTask,
-  'lastPublishedAt' | 'pendingPush' | 'nextReviewAt' | 'reviewReason' | 'reviewSource'
->>
+> &
+  Partial<
+    Pick<AnalysisTask, 'lastPublishedAt' | 'pendingPush' | 'nextReviewAt' | 'reviewReason' | 'reviewSource'>
+  >
 
 const tasksFile = path.resolve(process.env.TASKS_FILE?.trim() || path.resolve(process.cwd(), 'data/tasks.json'))
-const tasks = new Map<string, AnalysisTask>()
-const pendingDeletions = new Set<string>()
+let tasks = new Map<string, AnalysisTask>()
+let pendingDeletions = new Set<string>()
 let saveQueue = Promise.resolve()
 
-const persist = () => {
-  const snapshot = [...tasks.values()]
-  const deletionSnapshot = [...pendingDeletions].sort()
-  saveQueue = saveQueue.then(async () => {
-    await mkdir(path.dirname(tasksFile), { recursive: true })
-    const temporaryPath = `${tasksFile}.${process.pid}.tmp`
-    await writeFile(
-      temporaryPath,
-      `${JSON.stringify({ tasks: snapshot, pendingDeletions: deletionSnapshot }, null, 2)}\n`,
-      'utf8',
-    )
-    await rename(temporaryPath, tasksFile)
+const persist = async (next = tasks, deleted = pendingDeletions) => {
+  await mkdir(path.dirname(tasksFile), { recursive: true })
+  const temporaryPath = `${tasksFile}.${process.pid}.tmp`
+  await writeFile(
+    temporaryPath,
+    JSON.stringify({ tasks: [...next.values()], pendingDeletions: [...deleted].sort() }, null, 2) + '\n',
+    'utf8',
+  )
+  await rename(temporaryPath, tasksFile)
+}
+
+// Publish a new in-memory snapshot only after it has been written successfully.
+// A failed write must not poison the queue or leave a phantom running task.
+function changeTasks<T>(apply: (next: Map<string, AnalysisTask>, deleted: Set<string>) => T) {
+  const result = saveQueue.then(async () => {
+    const next = new Map(tasks)
+    const deleted = new Set(pendingDeletions)
+    const value = apply(next, deleted)
+    await persist(next, deleted)
+    tasks = next
+    pendingDeletions = deleted
+    return value
   })
-  return saveQueue
+  saveQueue = result.then(
+    () => {},
+    () => {},
+  )
+  return result
 }
 
 export const initializeTasks = async () => {
@@ -66,7 +80,12 @@ export const initializeTasks = async () => {
     for (const task of stored.tasks ?? []) {
       tasks.set(task.symbol, {
         ...task,
-        lastPublishedAt: task.lastPublishedAt ?? (task.hasAnalysis ? task.lastAnalyzedAt : null),
+        lastPublishedAt:
+          task.lastPublishedAt === undefined
+            ? task.hasAnalysis && !task.pendingPush
+              ? task.lastAnalyzedAt
+              : null
+            : task.lastPublishedAt,
         pendingPush: task.pendingPush === true,
         nextReviewAt: task.nextReviewAt ?? null,
         reviewReason: task.reviewReason ?? null,
@@ -98,20 +117,20 @@ export const initializeTasks = async () => {
       status: existing?.status === 'analyzing' || existing?.status === 'failed' ? existing.status : 'ready',
       requestedAt: existing?.requestedAt ?? target.analyzedAt,
       lastAnalyzedAt: existing?.lastAnalyzedAt ?? target.analyzedAt,
-      lastPublishedAt: existing?.lastPublishedAt ?? (existing?.pendingPush ? null : target.analyzedAt),
+      lastPublishedAt: existing ? existing.lastPublishedAt : target.analyzedAt,
       lastError: existing?.lastError ?? null,
       hasAnalysis: true,
       pendingPush: existing?.pendingPush ?? false,
       nextReviewAt: manifestReviewAt ?? existingReviewAt ?? migratedReview.nextReviewAt,
       reviewReason: manifestReviewAt
-        ? target.reviewReason ?? '按当前分析安排复核。'
+        ? (target.reviewReason ?? '按当前分析安排复核。')
         : existingReviewAt
-          ? existing?.reviewReason ?? '按当前分析安排复核。'
+          ? (existing?.reviewReason ?? '按当前分析安排复核。')
           : migratedReview.reviewReason,
       reviewSource: manifestReviewAt
-        ? target.reviewSource ?? 'ai'
+        ? (target.reviewSource ?? 'ai')
         : existingReviewAt
-          ? existing?.reviewSource ?? 'migration'
+          ? (existing?.reviewSource ?? 'migration')
           : migratedReview.reviewSource,
     })
   }
@@ -145,20 +164,26 @@ export const listTasks = async () => {
     const groupOrder = sortGroup(left) - sortGroup(right)
     if (groupOrder !== 0) return groupOrder
     if (isReviewDue(left.nextReviewAt) && isReviewDue(right.nextReviewAt)) {
-      return (left.nextReviewAt ?? '').localeCompare(right.nextReviewAt ?? '')
-        || left.symbol.localeCompare(right.symbol)
+      return (
+        (left.nextReviewAt ?? '').localeCompare(right.nextReviewAt ?? '') ||
+        left.symbol.localeCompare(right.symbol)
+      )
     }
-    return (right.lastAnalyzedAt ?? right.requestedAt).localeCompare(
-      left.lastAnalyzedAt ?? left.requestedAt,
+    return (
+      (right.lastAnalyzedAt ?? right.requestedAt).localeCompare(left.lastAnalyzedAt ?? left.requestedAt) ||
+      right.requestedAt.localeCompare(left.requestedAt) ||
+      left.symbol.localeCompare(right.symbol)
     )
-      || right.requestedAt.localeCompare(left.requestedAt)
-      || left.symbol.localeCompare(right.symbol)
   })
 }
 
 export const getTask = async (symbol: string) => {
   await saveQueue
-  return tasks.get(normalizeSymbol(symbol)) ?? null
+  return (
+    tasks.get(normalizeSymbol(symbol)) ??
+    [...tasks.values()].find((task) => symbolKey(task.symbol) === symbolKey(symbol)) ??
+    null
+  )
 }
 
 export const listPendingDeletions = async () => {
@@ -166,66 +191,70 @@ export const listPendingDeletions = async () => {
   return [...pendingDeletions].sort()
 }
 
-export const createTask = async (rawSymbol: string) => {
-  const symbol = requireValidSymbol(rawSymbol)
-  const existing =
-    tasks.get(symbol) ?? [...tasks.values()].find((task) => symbolKey(task.symbol) === symbolKey(symbol))
-  if (existing) return { task: existing, created: false }
-
-  const task: AnalysisTask = {
-    symbol,
-    name: null,
-    market: null,
-    status: 'waiting',
-    requestedAt: new Date().toISOString(),
-    lastAnalyzedAt: null,
-    lastPublishedAt: null,
-    lastError: null,
-    hasAnalysis: false,
-    pendingPush: false,
-    nextReviewAt: null,
-    reviewReason: null,
-    reviewSource: null,
-  }
-  tasks.set(symbol, task)
-  await persist()
-  return { task, created: true }
-}
-
-export const updateTask = async (rawSymbol: string, patch: Partial<Omit<AnalysisTask, 'symbol'>>) => {
-  const symbol = requireValidSymbol(rawSymbol)
-  const task = tasks.get(symbol)
-  if (!task) throw new Error('标的不存在。')
-  Object.assign(task, patch)
-  if (patch.hasAnalysis === true) pendingDeletions.delete(symbol)
-  await persist()
-  return task
-}
-
-export const removeTask = async (rawSymbol: string, publishDeletion: boolean) => {
-  const symbol = requireValidSymbol(rawSymbol)
-  const task = tasks.get(symbol)
-  if (!task) throw new Error('标的不存在。')
-  tasks.delete(symbol)
-  if (publishDeletion) pendingDeletions.add(symbol)
-  await persist()
-  return task
-}
-
-export const markChangesPublished = async (
-  rawSymbols: string[],
-  rawDeletedSymbols: string[],
-  publishedAt: string,
-) => {
-  for (const rawSymbol of rawSymbols) {
+export const createTask = (rawSymbol: string) =>
+  changeTasks((next) => {
     const symbol = requireValidSymbol(rawSymbol)
-    const task = tasks.get(symbol)
-    if (!task) throw new Error(`标的 ${symbol} 不存在。`)
-    task.pendingPush = false
-    task.lastPublishedAt = publishedAt
-  }
-  for (const rawSymbol of rawDeletedSymbols) {
-    pendingDeletions.delete(requireValidSymbol(rawSymbol))
-  }
-  await persist()
-}
+    const existing =
+      next.get(symbol) ?? [...next.values()].find((task) => symbolKey(task.symbol) === symbolKey(symbol))
+    if (existing) return { task: existing, created: false }
+
+    const task: AnalysisTask = {
+      symbol,
+      name: null,
+      market: null,
+      status: 'waiting',
+      requestedAt: new Date().toISOString(),
+      lastAnalyzedAt: null,
+      lastPublishedAt: null,
+      lastError: null,
+      hasAnalysis: false,
+      pendingPush: false,
+      nextReviewAt: null,
+      reviewReason: null,
+      reviewSource: null,
+    }
+    next.set(symbol, task)
+    return { task, created: true }
+  })
+
+export const updateTask = (rawSymbol: string, patch: Partial<Omit<AnalysisTask, 'symbol'>>) =>
+  changeTasks((next, deleted) => {
+    const symbol = requireValidSymbol(rawSymbol)
+    const task = next.get(symbol)
+    if (!task) throw new Error('标的不存在。')
+    const updated = { ...task, ...patch }
+    if (patch.status !== undefined) {
+      const allowed =
+        task.status === 'analyzing'
+          ? patch.status === 'failed' || patch.status === 'ready'
+          : patch.status === 'analyzing'
+      if (!allowed || (patch.status === 'ready' && !updated.hasAnalysis))
+        throw Error('分析状态已变化，请刷新任务。')
+    }
+    if (updated.pendingPush && !updated.hasAnalysis) throw Error('尚无可发布的分析。')
+    if (patch.hasAnalysis === true) deleted.delete(symbol)
+    next.set(symbol, updated)
+    return updated
+  })
+
+export const removeTask = (rawSymbol: string, publishDeletion: boolean) =>
+  changeTasks((next, deleted) => {
+    const symbol = requireValidSymbol(rawSymbol)
+    const task = next.get(symbol)
+    if (!task) throw new Error('标的不存在。')
+    if (task.status === 'analyzing') throw Error('请等待标的分析完成。')
+    next.delete(symbol)
+    if (publishDeletion) deleted.add(symbol)
+    return task
+  })
+
+export const markChangesPublished = (rawSymbols: string[], rawDeletedSymbols: string[], publishedAt: string) =>
+  changeTasks((next, deleted) => {
+    for (const rawSymbol of rawSymbols) {
+      const symbol = requireValidSymbol(rawSymbol)
+      const task = next.get(symbol)
+      if (!task?.pendingPush || task.status === 'analyzing') throw Error('待发布标的已变化。')
+      next.set(symbol, { ...task, pendingPush: false, lastPublishedAt: publishedAt })
+    }
+    for (const rawSymbol of rawDeletedSymbols) deleted.delete(requireValidSymbol(rawSymbol))
+  })

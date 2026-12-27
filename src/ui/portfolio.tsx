@@ -166,14 +166,17 @@ export function Home({
       .catch(() => {})
   }, [])
   const metric = ten ? 'fixed_mult_irr_pct' : 'strict_perp_irr_pct'
-  const top = [...m.ranked].sort((a, b) => b[metric] - a[metric]).slice(0, 8)
+  const top = m.ranked
+    .filter((r) => !r.historical)
+    .sort((a, b) => b[metric] - a[metric])
+    .slice(0, 8)
   const max = Math.max(15, Math.ceil(Math.max(...top.map((t) => t[metric])) / 5) * 5)
   const alerts = m.observations.filter((s) => s.breached).sort((a, b) => a.priority.localeCompare(b.priority))
   const pending = m.observations.filter((s) => ['待核实', '已到期'].includes(s.status))
   const allRows = [...m.ranked, ...m.draft_ranked]
-  const existingSet = new Set(m.researchSymbols)
+  const existingSet = new Set([...m.researchSymbols, ...m.removedSymbols])
   const buyZone = m.ranked.filter(
-    (r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER',
+    (r) => !r.historical && (r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER'),
   )
   const unimportedReports = reports.filter((r) => convertible(r) && !existingSet.has(symbolKey(r.symbol)))
   const updatedReports = allRows.filter((r) => r.report_updated)

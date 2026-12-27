@@ -58,6 +58,7 @@ const entrySchema = z.object({
 })
 export type Entry = z.infer<typeof entrySchema>
 export const watchSchema = z.object({
+  revision: z.number().int().nonnegative().optional(),
   entries: z.array(entrySchema).optional(),
   ideas: z.array(z.object({ id: z.string(), rule: ruleSchema, url: z.string() })).default([]),
   suggested: z.string().optional(),
