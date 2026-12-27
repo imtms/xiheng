@@ -21,7 +21,7 @@ export async function api<T>(
     body: JSON.stringify(body),
   })
   const data = await r.json()
-  if (!r.ok) throw Error(data.error || '请求失败')
+  if (!r.ok) throw Object.assign(Error(data.error || '请求失败'), { status: r.status })
   return data
 }
 export const num = (n?: number | null, digits = 2) => (n == null ? '—' : n.toFixed(digits))

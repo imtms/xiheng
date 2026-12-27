@@ -171,8 +171,10 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
       )
       .map((r, i) => ({ ...r, rank: i + 1 }))
   const ranked = rank('verified')
-  const observations = members.flatMap((t) => sentinels(t, state.watches?.[t.symbol]))
-  const watchTargets = members.map((t) => ({ symbol: t.symbol, name: t.name, stage: t.review_status }))
+  // Include unpriced targets in both membership checks and verified monitoring.
+  const verified = members.filter((t) => t.review_status === 'verified')
+  const observations = verified.flatMap((t) => sentinels(t, state.watches?.[t.symbol]))
+  const watchTargets = verified.map((t) => ({ symbol: t.symbol, name: t.name, stage: t.review_status }))
   const ah_arbitrage = members.flatMap((t) => {
     const a = state.quotes[t.quote_code],
       h = t.ah_pair_code && state.quotes[t.ah_pair_code]
@@ -183,7 +185,8 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
     versions_checked: opts?.manifestDates !== undefined,
     draft_ranked: rank('draft'),
     factor_audit: audit(ranked),
-    sentinels: observations.filter((s) => s.stage === 'verified' && s.status !== '已暂停'),
+    researchSymbols: members.map((t) => t.symbol),
+    sentinels: observations.filter((s) => s.status !== '已暂停'),
     observations,
     watchTargets,
     ah_arbitrage,

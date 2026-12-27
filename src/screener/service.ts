@@ -405,6 +405,7 @@ export async function refresh() {
     missing.length ? '部分代码未取到新价，沿用上次报价：' + missing.join('、') : '',
   ].filter(Boolean)
   for (const t of targets(draftState).values()) {
+    if (t.review_status !== 'verified') continue
     const book = state.watches?.[t.symbol]
     if (!book?.entries?.some((e) => priceMetric(e.rule) && !e.paused)) continue
     const q = fetched[t.quote_code],
@@ -427,7 +428,7 @@ export async function refresh() {
   }
   const updatedCustom = backfilledCustom.map((t) => {
     const q = fetched[t.quote_code]
-    return q ? updatePriceSentinels(t, q.price) : t
+    return q && t.review_status === 'verified' ? updatePriceSentinels(t, q.price) : t
   })
   const manifestDates = await manifestDateMap(state)
   return commit(
@@ -659,8 +660,11 @@ export async function refreshStaleFinancials(maxDays = 120) {
 export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
   const state = load()
   const existing = find(state, rawSymbol)
-  const needsPrice =
-    watchOnly && state.watches?.[existing.symbol]?.entries?.some((e) => !e.paused && priceMetric(e.rule))
+  const verified = existing.review_status === 'verified'
+  // A target can leave final review while an earlier symbol is being refreshed.
+  if (watchOnly && !verified) return monitor(state)
+  const book = verified ? state.watches?.[existing.symbol] : undefined
+  const needsPrice = watchOnly && book?.entries?.some((e) => !e.paused && priceMetric(e.rule))
   const q =
     (!needsPrice && state.quotes[existing.quote_code]) ||
     (await getQuotes([existing.quote_code]))[existing.quote_code]
@@ -685,7 +689,6 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
         : null,
   }
   const end = String(snap.report_end).slice(0, 10)
-  const book = state.watches?.[existing.symbol]
   // Screening proxies (HK margins/cash flows, domestic median ROE, estimated EBITDA)
   // must not independently confirm or dismiss a company-specific observation.
   const equity = snap.equity_b
@@ -722,7 +725,7 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
   }
   const fresh = buildTarget(snap, existing.name, existing.sector || '', state.macro)
   const updatedSentinels = existing.sentinels.map((s) => {
-    const val = s.auto_metric ? metricMap[s.auto_metric] : undefined
+    const val = verified && s.auto_metric ? metricMap[s.auto_metric] : undefined
     return typeof val === 'number' && Number.isFinite(val) ? { ...s, current: val } : s
   })
   const nextTarget: Target = {
@@ -743,7 +746,9 @@ export async function refreshFinancials(rawSymbol: string, watchOnly = false) {
 export async function refreshDueWatches() {
   const state = load()
   const failed: string[] = []
+  const members = targets(state)
   for (const [symbol, book] of Object.entries(state.watches ?? {})) {
+    if (members.get(symbol)?.review_status !== 'verified') continue
     if (
       !book.entries?.some(
         (e) =>

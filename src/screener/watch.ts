@@ -130,6 +130,7 @@ export function observation(e: Entry) {
   return { status, due: status === '待核实' ? '' : due, valid, last }
 }
 export function sentinels(t: Target, book?: Book) {
+  if (t.review_status !== 'verified') return []
   return entriesFor(t, book).map((e) => {
     const { status, due, valid, last } = observation(e)
     const { name: metric, priority, op, threshold, unit, action, kind, auto_metric } = e.rule

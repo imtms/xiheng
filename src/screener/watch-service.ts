@@ -41,10 +41,12 @@ const jobs = new Map<string, Job>()
 function snapshot(symbol: string) {
   const state = load(),
     t = find(state, symbol)
+  // Also rechecked before persisting an in-flight AI response.
+  if (t.review_status !== 'verified') throw new Conflict('仅终审标的可跟踪证伪，请先转入终审。')
   const book: Book = state.watches?.[t.symbol] ?? { ideas: [] }
   const entries = entriesFor(t, book)
   const version = createHash('sha256')
-    .update(JSON.stringify([entries, book.ideas, book.suggested]))
+    .update(JSON.stringify([t.verified_at, entries, book.ideas, book.suggested]))
     .digest('hex')
   return { state, t, book, entries, version }
 }

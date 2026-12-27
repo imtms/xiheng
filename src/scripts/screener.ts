@@ -179,7 +179,7 @@ switch (command) {
         ...watchFailures.map((symbol) => '- 观察财报更新失败 · ' + symbol),
         ...watchActions.map(
           (s) =>
-            `- ${s.stage === 'verified' ? '终审' : '候选'} · ${s.symbol} ${s.priority} ${s.status} · ${s.condition}`,
+            `- 终审 · ${s.symbol} ${s.priority} ${s.status} · ${s.condition}`,
         ),
         ...m.factor_audit.warnings.map((w) => `- 护栏预警：${w}`),
         ...dueReviews.map((r) => `- 报告到期复核：${r.symbol} ${r.name || ''}（${r.nextReviewAt}）`),

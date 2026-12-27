@@ -192,10 +192,10 @@ export function Research({
   async function syncFinancials() {
     if (busy) return
     setBusy(true)
-    setActionMsg('正在刷新公开财报与自动哨兵…')
+    setActionMsg('正在刷新公开财报…')
     try {
       const next = await api<Monitor>('target/' + encodeURIComponent(t.symbol) + '/refresh-financials', {})
-      saved(next, t.symbol + ' 已刷新最新公开财报与自动哨兵（人工估值假设保持不变）')
+      saved(next, t.symbol + ' 已刷新公开财报（人工估值假设保持不变）')
     } catch (e) {
       setActionMsg(errorText(e))
       setBusy(false)
@@ -251,8 +251,8 @@ export function Research({
       )
     )
       return
-    if (verified && status === 'draft' && !confirm('退回候选后会停止参与终审监控，继续吗？')) return
-    if (status === 'verified' && !confirm('确认已核验财报、护城河与风险假设？将以真实行情保存，纳入终审监控。'))
+    if (verified && status === 'draft' && !confirm('退回候选后停止跟踪证伪，保留观察条件和历史记录。继续吗？')) return
+    if (status === 'verified' && !confirm('确认已核验财报、护城河与风险假设？将以真实行情保存，纳入终审监控并启用未暂停的观察条件。'))
       return
     setBusy(true)
     try {
@@ -338,7 +338,7 @@ export function Research({
                     </button>
                   )}
                   <button className="link" disabled={busy} onClick={syncFinancials}>
-                    刷新财报与哨兵
+                    {verified ? '刷新财报与哨兵' : '刷新财报'}
                   </button>
                 </div>
               </div>
@@ -405,22 +405,26 @@ export function Research({
                   {d.ah.connect_recommendation}
                 </p>
               )}
-              <button
-                className="watch-entry between"
-                disabled={busy}
-                onClick={() => {
-                  if (!(edited.length + edits.length) || confirm('放弃未保存的校准并打开观察清单？')) {
-                    close()
-                    watch(t.symbol)
-                  }
-                }}
-              >
-                <b>观察与证伪</b>
-                <span>
-                  {d.sentinels.filter((s) => s.breached).length} 触发 ·{' '}
-                  {d.sentinels.filter((s) => ['待核实', '已到期'].includes(s.status)).length} 待复核 →
-                </span>
-              </button>
+              {verified ? (
+                <button
+                  className="watch-entry between"
+                  disabled={busy}
+                  onClick={() => {
+                    if (!(edited.length + edits.length) || confirm('放弃未保存的校准并打开观察清单？')) {
+                      close()
+                      watch(t.symbol)
+                    }
+                  }}
+                >
+                  <b>观察与证伪</b>
+                  <span>
+                    {d.sentinels.filter((s) => s.breached).length} 触发 ·{' '}
+                    {d.sentinels.filter((s) => ['待核实', '已到期'].includes(s.status)).length} 待复核 →
+                  </span>
+                </button>
+              ) : (
+                <small>转入终审后才开始跟踪证伪。</small>
+              )}
               {t.analyst_memo && <p className="callout positive">{t.analyst_memo}</p>}
               {t.analysis_notes.length > 0 && (
                 <details>

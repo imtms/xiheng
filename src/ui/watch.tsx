@@ -30,8 +30,7 @@ function Badge({ status }: { status: string }) {
 export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
   const [query, setQuery] = useState(''),
     [priority, setPriority] = useState(''),
-    [filter, setFilter] = useState('全部'),
-    [stage, setStage] = useState('')
+    [filter, setFilter] = useState('全部')
   const bySymbol = new Map<string, Signal[]>()
   for (const s of data.observations) {
     if (priority && s.priority !== priority) continue
@@ -39,11 +38,7 @@ export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
     bySymbol.get(s.symbol)!.push(s)
   }
   const units = data.watchTargets
-    .filter(
-      (t) =>
-        (!stage || t.stage === stage) &&
-        (t.symbol + ' ' + t.name).toLowerCase().includes(query.trim().toLowerCase()),
-    )
+    .filter((t) => (t.symbol + ' ' + t.name).toLowerCase().includes(query.trim().toLowerCase()))
     .map((t) => {
       const signals = bySymbol.get(t.symbol) ?? []
       const visible = signals
@@ -64,7 +59,7 @@ export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
       (a, b) =>
         order.indexOf(a.first?.status ?? '已暂停') - order.indexOf(b.first?.status ?? '已暂停') ||
         (a.first?.priority ?? '').localeCompare(b.first?.priority ?? '') ||
-        b.stage.localeCompare(a.stage),
+        a.symbol.localeCompare(b.symbol),
     )
   const tabs = ['全部', '已触发', '待复核', '未触发', '已暂停', ...(!priority ? ['未设置'] : [])]
   return (
@@ -80,11 +75,6 @@ export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <select aria-label="研究阶段" value={stage} onChange={(e) => setStage(e.target.value)}>
-          <option value="">全部阶段</option>
-          <option value="verified">终审</option>
-          <option value="draft">候选</option>
-        </select>
         <select
           aria-label="观察级别"
           value={priority}
@@ -123,15 +113,13 @@ export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
       </div>
       <div className="watch-legend">
         <small>按标的显示最优先的一项 · 待复核包含到期和证据不足</small>
-        <small>仅终审触发通知</small>
+        <small>仅跟踪终审标的</small>
       </div>
-      {rows.map(({ symbol, name, stage, first: s, signals, visible }) => (
+      {rows.map(({ symbol, name, first: s, signals, visible }) => (
         <button key={symbol} className="watch-unit" onClick={() => watch(symbol)}>
           <span>
             <b>{symbol}</b>
-            <small>
-              {name} · {stage === 'verified' ? '终审' : '候选'}
-            </small>
+            <small>{name}</small>
           </span>
           <span className="watch-signal">
             {s ? (
@@ -399,7 +387,16 @@ export function WatchDialog({
         receive(next)
         setError(next.job ? '' : '任务已中断，请核对上次结果。')
       } catch (e) {
-        if (!stopped) setError(errorText(e))
+        if (stopped) return
+        // A demotion in another session ends polling as well as server-side tracking.
+        if (e instanceof Error && 'status' in e && (e.status === 409 || e.status === 400)) {
+          stopped = true
+          clearInterval(timer)
+          refresh()
+          close()
+          return
+        }
+        setError(errorText(e))
       }
     }, 3000)
     return () => {

@@ -74,7 +74,7 @@ export function Ladder({
     ...figureColumns<Row>((r) => (r.historical ? '历史 ' : '') + (priceDay(r.price_date) || '日期未知')),
     ['10Y IRR', (r) => pct(r.fixed_mult_irr_pct), (r) => r.fixed_mult_irr_pct],
   ]
-  if (!compact)
+  if (!compact && !draft)
     columns.splice(1, 0, [
       '跟踪',
       (r) => (
@@ -171,7 +171,7 @@ export function Home({
   const alerts = m.observations.filter((s) => s.breached).sort((a, b) => a.priority.localeCompare(b.priority))
   const pending = m.observations.filter((s) => ['待核实', '已到期'].includes(s.status))
   const allRows = [...m.ranked, ...m.draft_ranked]
-  const existingSet = new Set(m.watchTargets.map((r) => r.symbol))
+  const existingSet = new Set(m.researchSymbols)
   const buyZone = m.ranked.filter(
     (r) => r.gate_status === 'GATE_2_ADD_CORE' || r.gate_status === 'GATE_1_STARTER',
   )
@@ -374,10 +374,7 @@ export function Home({
                 {s.symbol}
               </span>
               <span>{s.condition}</span>
-              <span>
-                {s.stage === 'verified' ? '终审' : '候选'} ·{' '}
-                {s.current != null ? s.current + s.unit : '事件触发'}
-              </span>
+              <span>{s.current != null ? s.current + s.unit : '事件触发'}</span>
               <ChevronRight />
             </button>
           ))}

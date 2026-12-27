@@ -73,7 +73,7 @@ test('event claims need searched sources and an explicit verdict, unknown never 
   e.paused = true
   assert.equal(observation(e).status, '已暂停')
 })
-test('private observation survives target replacement, stays out of draft alerts and deduplicates after unknown', () => {
+test('demotion freezes private observations, promotion restores them even without quotes and deduplicates alerts', () => {
   const s = initial(),
     t = presets.find((t) => t.symbol === 'LII')!
   const e = make()
@@ -83,10 +83,15 @@ test('private observation survives target replacement, stays out of draft alerts
   s.watches = { LII: book }
   s.custom = [{ ...t, review_status: 'draft', sentinels: [] }]
   const draft = monitor(stateSchema.parse(s))
-  assert.equal(draft.observations.find((r) => r.symbol === 'LII')?.status, '已触发')
+  assert.ok(draft.researchSymbols.includes('LII'))
+  assert.ok(!draft.watchTargets.some((r) => r.symbol === 'LII'))
+  assert.ok(!draft.observations.some((r) => r.symbol === 'LII'))
   assert.ok(!draft.sentinels.some((r) => r.symbol === 'LII'))
   s.custom = []
-  const first = alerts(monitor(s), false, { gates: {}, sentinels: {}, ah_winners: {} })
+  const restored = monitor(s)
+  assert.ok(restored.watchTargets.some((r) => r.symbol === 'LII'))
+  assert.equal(restored.observations.find((r) => r.symbol === 'LII')?.status, '已触发')
+  const first = alerts(restored, false, { gates: {}, sentinels: {}, ah_winners: {} })
   assert.ok(first.alerts.some((a) => a.body.includes('季度营业利润率')))
   observeMetrics(book, { opm_pct: null }, date, '财报', '缺失')
   const uncertain = alerts(monitor(s), false, first.next)

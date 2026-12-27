@@ -169,7 +169,7 @@ function App() {
     const timer = setInterval(() => reload().catch((e) => setNotice(errorText(e))), 5000)
     return () => clearInterval(timer)
   }, [running, view])
-  const existing = new Set(data?.watchTargets.map((t) => symbolKey(t.symbol)) || [])
+  const existing = new Set(data?.researchSymbols.map(symbolKey) || [])
   const matching = reports.find((r) => symbolKey(r.symbol) === symbolKey(symbol))
   const found = existing.has(symbolKey(symbol))
   const close = () => {
