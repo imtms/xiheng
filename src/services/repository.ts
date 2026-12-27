@@ -150,32 +150,36 @@ async function previousFile(file: string) {
 
 // Restore exact bytes if the index or the associated task update fails after a file change.
 async function writeReport(
-  target: string,
+  targets: string[],
   analysis: PublishableAnalysis | null,
   index: TargetManifest | null,
   finish?: Finish,
 ) {
-  const oldReport = await previousFile(target)
+  const changed = new Map<string, string | null>()
   const oldIndex = index && (await previousFile(manifestPath))
   const restore = (file: string, data: string | null) =>
     data === null ? unlink(file) : writeAtomic(file, data)
-  if (analysis) await writeJsonAtomic(target, analysis)
-  else if (oldReport !== null) await unlink(target)
   let indexWritten = false
   try {
+    for (const target of targets) {
+      const previous = await previousFile(target)
+      if (analysis) await writeJsonAtomic(target, analysis)
+      else if (previous !== null) await unlink(target)
+      else continue
+      changed.set(target, previous)
+    }
     if (index) {
       await writeJsonAtomic(manifestPath, index)
       indexWritten = true
     }
     await finish?.()
   } catch (e) {
-    const undo = []
-    if (analysis || oldReport !== null) undo.push(restore(target, oldReport))
+    const undo = [...changed].map(([file, previous]) => restore(file, previous))
     if (indexWritten) undo.push(restore(manifestPath, oldIndex))
     await Promise.all(undo)
     throw e
   }
-  return oldReport !== null
+  return changed.size > 0
 }
 
 export const saveAnalysis = <T extends PublishableAnalysis>(analysis: T, finish?: Finish) =>
@@ -200,7 +204,7 @@ export const saveAnalysis = <T extends PublishableAnalysis>(analysis: T, finish?
     )
 
     await writeReport(
-      targetPath,
+      [targetPath],
       analysis,
       { version: 1, generatedAt: new Date().toISOString(), targets },
       finish,
@@ -263,21 +267,18 @@ export const rebuildManifestValuations = () =>
     return { total: targets.length, changed }
   })
 
-export const deleteAnalysis = (rawSymbol: string, finish?: Finish) =>
+export const deleteAnalysis = (raw: string | string[], finish?: Finish) =>
   changeManifest(async () => {
-    const symbol = requireValidSymbol(rawSymbol)
-    const targetPath = path.join(targetsDirectory, `${symbol}.json`)
+    const symbols = new Set((typeof raw === 'string' ? [raw] : raw).map(requireValidSymbol))
+    const paths = [...symbols].map((s) => path.join(targetsDirectory, s + '.json'))
     const manifest = await readManifest()
-    const hadManifestTarget = manifest.targets.some((target) => target.symbol === symbol)
-    const index = hadManifestTarget
-      ? ({
-          version: 1,
-          generatedAt: new Date().toISOString(),
-          targets: manifest.targets.filter((target) => target.symbol !== symbol),
-        } satisfies TargetManifest)
-      : null
-    const removedFile = await writeReport(targetPath, null, index, finish)
-    return { removed: removedFile || hadManifestTarget }
+    const targets = manifest.targets.filter((t) => !symbols.has(t.symbol))
+    const index =
+      targets.length === manifest.targets.length
+        ? null
+        : { ...manifest, generatedAt: new Date().toISOString(), targets }
+    const removedFile = await writeReport(paths, null, index, finish)
+    return { removed: removedFile || !!index }
   })
 
 const runGit = (args: string[]) => execFileAsync('git', ['-C', frontendRepoPath, ...args])

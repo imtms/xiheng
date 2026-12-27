@@ -13,7 +13,7 @@ import {
   type Finding,
 } from '../screener/watch.js'
 import type { WatchView } from '../screener/watch-service.js'
-import { api, errorText, Modal, type Open } from './common.js'
+import { api, errorText, Modal, Table, type Open } from './common.js'
 
 const order = ['已触发', '已到期', '待核实', '未触发', '已暂停']
 function Badge({ status }: { status: string }) {
@@ -27,10 +27,43 @@ function Badge({ status }: { status: string }) {
           : ''
   return <span className={'badge ' + tone}>{status}</span>
 }
-export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
+export function WatchQueue({
+  data,
+  watch,
+  onMonitor,
+}: {
+  data: Monitor
+  watch: Open
+  onMonitor: (next: Monitor, msg: string) => void
+}) {
+  const initialStatus =
+    location.hash === '#pending' ? '待复核' : location.hash === '#triggered' ? '已触发' : '全部'
+  const [flat, setFlat] = useState(initialStatus !== '全部')
+  async function change(rows: Signal[], action: 'pause' | 'resume' | 'remove') {
+    const grouped = new Map<string, string[]>()
+    for (const r of rows) {
+      if (!grouped.has(r.symbol)) grouped.set(r.symbol, [])
+      grouped.get(r.symbol)!.push(r.sentinel_id)
+    }
+    const next = await api<Monitor>('watches/batch', {
+      revision: data.revision,
+      action,
+      items: [...grouped].map(([symbol, ids]) => ({ symbol, ids })),
+    })
+    const msg =
+      '已' +
+      { pause: '暂停', resume: '恢复', remove: '删除' }[action] +
+      ' ' +
+      rows.length +
+      ' 项观察，涉及 ' +
+      grouped.size +
+      ' 只终审标的'
+    onMonitor(next, msg)
+    return msg
+  }
   const [query, setQuery] = useState(''),
     [priority, setPriority] = useState(''),
-    [filter, setFilter] = useState('全部')
+    [filter, setFilter] = useState<string>(initialStatus)
   const bySymbol = new Map<string, Signal[]>()
   for (const s of data.observations) {
     if (priority && s.priority !== priority) continue
@@ -61,10 +94,24 @@ export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
         (a.first?.priority ?? '').localeCompare(b.first?.priority ?? '') ||
         a.symbol.localeCompare(b.symbol),
     )
-  const tabs = ['全部', '已触发', '待复核', '未触发', '已暂停', ...(!priority ? ['未设置'] : [])]
+  const tabs = ['全部', '已触发', '待复核', '未触发', '已暂停', ...(!priority && !flat ? ['未设置'] : [])]
   return (
     <div className="card watch-queue">
       <div className="watch-filter">
+        <div className="segments">
+          <button aria-pressed={!flat} onClick={() => setFlat(false)}>
+            按标的
+          </button>
+          <button
+            aria-pressed={flat}
+            onClick={() => {
+              setFlat(true)
+              if (filter === '未设置') setFilter('全部')
+            }}
+          >
+            按条件批量管理
+          </button>
+        </div>
         <label className="search">
           <Search />
           <input
@@ -96,57 +143,127 @@ export function WatchQueue({ data, watch }: { data: Monitor; watch: Open }) {
           <button key={x} aria-pressed={filter === x} onClick={() => setFilter(x)}>
             {x}{' '}
             <b>
-              {
-                units.filter((t) =>
-                  x === '全部'
-                    ? !priority || t.signals.length
-                    : x === '未设置'
-                      ? !t.signals.length
-                      : t.signals.some((s) =>
-                          x === '待复核' ? ['已到期', '待核实'].includes(s.status) : s.status === x,
-                        ),
-                ).length
-              }
+              {flat
+                ? units
+                    .flatMap((t) => t.signals)
+                    .filter(
+                      (s) =>
+                        x === '全部' ||
+                        (x === '待复核' ? ['已到期', '待核实'].includes(s.status) : s.status === x),
+                    ).length
+                : units.filter((t) =>
+                    x === '全部'
+                      ? !priority || t.signals.length
+                      : x === '未设置'
+                        ? !t.signals.length
+                        : t.signals.some((s) =>
+                            x === '待复核' ? ['已到期', '待核实'].includes(s.status) : s.status === x,
+                          ),
+                  ).length}
             </b>
           </button>
         ))}
       </div>
       <div className="watch-legend">
-        <small>按标的显示最优先的一项 · 待复核包含到期和证据不足</small>
+        <small>
+          {flat ? '按条件计数 · 仅处理勾选的条件，暂停会保留历史' : '按标的计数 · 每只显示最优先的一项'} ·
+          待复核包含到期和证据不足
+        </small>
         <small>仅跟踪终审标的</small>
       </div>
-      {rows.map(({ symbol, name, first: s, signals, visible }) => (
-        <button key={symbol} className="watch-unit" onClick={() => watch(symbol)}>
-          <span>
-            <b>{symbol}</b>
-            <small>{name}</small>
-          </span>
-          <span className="watch-signal">
-            {s ? (
-              <>
-                <b>{s.priority}</b> {s.condition}
+      {flat ? (
+        <Table<Signal>
+          compact
+          rows={rows.flatMap((t) => t.visible)}
+          open={watch}
+          scope={data.revision}
+          rowKey={(r) => r.symbol + ' / ' + r.sentinel_id}
+          batches={[
+            {
+              label: '暂停',
+              can: (r) => r.status !== '已暂停',
+              confirm: (rs) => '暂停 ' + rs.length + ' 项观察与提醒，保留历史？',
+              run: (rs) => change(rs, 'pause'),
+            },
+            {
+              label: '恢复',
+              can: (r) => r.status === '已暂停',
+              confirm: (rs) => '恢复 ' + rs.length + ' 项观察与提醒？',
+              run: (rs) => change(rs, 'resume'),
+            },
+            {
+              label: '删除条件',
+              danger: true,
+              confirm: (rs) => '永久删除 ' + rs.length + ' 条观察条件及其历史？终审阶段保持不变。',
+              run: (rs) => change(rs, 'remove'),
+            },
+          ]}
+          columns={[
+            [
+              '标的',
+              (r) => (
+                <button className="stock" onClick={() => watch(r.symbol)}>
+                  {r.symbol}
+                  <small>{r.name}</small>
+                </button>
+              ),
+              (r) => r.symbol,
+            ],
+            [
+              '观察条件',
+              (r) => (
+                <div className="condition-text">
+                  <b>{r.priority}</b> {r.condition}
+                </div>
+              ),
+              (r) => r.priority,
+            ],
+            ['状态', (r) => <Badge status={r.status} />, (r) => r.status],
+            ['上次读数', (r) => (r.current == null ? '—' : r.current + r.unit)],
+            ['复核日', (r) => r.due || '—', (r) => r.due],
+          ]}
+        />
+      ) : (
+        <>
+          {' '}
+          {rows.map(({ symbol, name, first: s, signals, visible }) => (
+            <button key={symbol} className="watch-unit" onClick={() => watch(symbol)}>
+              <span>
+                <b>{symbol}</b>
+                <small>{name}</small>
+              </span>
+              <span className="watch-signal">
+                {s ? (
+                  <>
+                    <b>{s.priority}</b> {s.condition}
+                    <small>
+                      {s.current != null
+                        ? (s.source === '原快照' ? '历史快照 ' : '上次读数 ') + s.current + s.unit + ' · '
+                        : ''}
+                      {s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
+                      {s.previousHit && !s.breached ? ' · 上次已触发' : ''}
+                    </small>
+                  </>
+                ) : (
+                  '尚未设置观察条件'
+                )}
+              </span>
+              <span>
+                <Badge status={s?.status ?? '未设置'} />
                 <small>
-                  {s.current != null
-                    ? (s.source === '原快照' ? '历史快照 ' : '上次读数 ') + s.current + s.unit + ' · '
-                    : ''}
-                  {s.asOf || (s.current == null ? '等待首次核实' : '日期未知')}
-                  {s.previousHit && !s.breached ? ' · 上次已触发' : ''}
+                  {s
+                    ? filter === '全部'
+                      ? signals.length + ' 项观察'
+                      : visible.length + ' 项匹配'
+                    : '开始设置'}
                 </small>
-              </>
-            ) : (
-              '尚未设置观察条件'
-            )}
-          </span>
-          <span>
-            <Badge status={s?.status ?? '未设置'} />
-            <small>
-              {s ? (filter === '全部' ? signals.length + ' 项观察' : visible.length + ' 项匹配') : '开始设置'}
-            </small>
-          </span>
-          <ChevronRight />
-        </button>
-      ))}
-      {!rows.length && <div className="empty">暂无匹配标的</div>}
+              </span>
+              <ChevronRight />
+            </button>
+          ))}
+          {!rows.length && <div className="empty">暂无匹配标的</div>}
+        </>
+      )}
     </div>
   )
 }
@@ -363,7 +480,13 @@ export function WatchDialog({
   const running = !!data.job?.running,
     busy = saving || running
   const active = data.entries.filter((e) => !e.paused)
-  const ids = selected.length ? selected : active.map((e) => e.id)
+  const ids = active.filter((e) => !selected.length || selected.includes(e.id)).map((e) => e.id)
+  const paused = selected.filter((id) => !ids.includes(id))
+  function bulk(operation: 'pause' | 'resume' | 'remove', chosenIds: string[]) {
+    const label = { pause: '暂停', resume: '恢复', remove: '删除' }[operation]
+    if (operation === 'remove' && !confirm('永久删除所选 ' + chosenIds.length + ' 项观察及其历史？')) return
+    run({ action: 'batch', operation, ids: chosenIds }, '已' + label + ' ' + chosenIds.length + ' 项观察')
+  }
   const shown = tab === 'ideas'
   function receive(next: WatchView) {
     setData(next)
@@ -554,13 +677,53 @@ export function WatchDialog({
                 </button>
               ) : (
                 active.length > 0 && (
-                  <button className="primary" disabled={busy || !data.configured} onClick={() => ai('check')}>
+                  <button
+                    className="primary"
+                    disabled={busy || !data.configured || !ids.length || ids.length > 12}
+                    onClick={() => ai('check')}
+                  >
                     <RefreshCw />
                     AI 复核{selected.length ? '所选' : '全部'} · {ids.length}
                   </button>
                 )
               )}
             </div>
+            {shown && !!ideas.length && (
+              <button
+                className="link"
+                disabled={busy}
+                onClick={() => setChosen(chosen.length === ideas.length ? [] : ideas.map((i) => i.id))}
+              >
+                {chosen.length === ideas.length ? '清空选择' : '全选建议'}
+              </button>
+            )}
+            {!shown && !!data.entries.length && (
+              <div className="inline watch-tools">
+                <button
+                  className="link"
+                  disabled={busy}
+                  onClick={() =>
+                    setSelected(selected.length === data.entries.length ? [] : data.entries.map((e) => e.id))
+                  }
+                >
+                  {selected.length === data.entries.length ? '清空选择' : '全选条件'}
+                </button>
+                {!!selected.length && (
+                  <>
+                    <button disabled={busy || !ids.length} onClick={() => bulk('pause', ids)}>
+                      暂停 · {ids.length}
+                    </button>
+                    <button disabled={busy || !paused.length} onClick={() => bulk('resume', paused)}>
+                      恢复 · {paused.length}
+                    </button>
+                    <button className="negative" disabled={busy} onClick={() => bulk('remove', selected)}>
+                      删除 · {selected.length}
+                    </button>
+                  </>
+                )}
+                {ids.length > 12 && <small>AI 每次最多复核 12 项，请减少勾选。</small>}
+              </div>
+            )}
             {!data.configured && (
               <p className="callout watch">尚未配置 AI 服务。可先手动设置自动财报或行情条件。</p>
             )}
@@ -634,7 +797,7 @@ export function WatchDialog({
                     <label className="watch-check">
                       <input
                         type="checkbox"
-                        disabled={busy || e.paused}
+                        disabled={busy}
                         checked={selected.includes(e.id)}
                         onChange={() => setSelected(toggle(selected, e.id))}
                       />

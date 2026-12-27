@@ -29,6 +29,7 @@ export const stateSchema = z.object({
       (items) => new Set(items.map((t) => symbolKey(t.symbol))).size === items.length,
       '研究库存在重复证券代码',
     ),
+  dismissedScan: z.object({ at: z.string(), symbols: z.array(z.string()) }).optional(),
   removedSymbols: z.array(z.string()).optional(),
   watches: z.record(z.string(), watchSchema).optional(),
   macro: macroSchema,
@@ -167,6 +168,7 @@ export function monitor(state: State, markets?: string[], opts?: MonitorOptions)
     return [
       {
         ...evaluate(targetWithRating, q.price, state.macro, valuationDate(t, q, state.generated_at)),
+        preset: presets.some((p) => p.symbol === t.symbol),
         price_date: q.as_of || (!q.historical ? state.generated_at : undefined),
         quote_source: q.via,
         change_pct: q.change_pct,

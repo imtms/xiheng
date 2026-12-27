@@ -81,7 +81,7 @@ function acquireLock(lock: string) {
   throw new Conflict('工作台正在写入，请稍后刷新重试')
 }
 
-type Transition = { symbol: string; status: Target['review_status'] | 'remove' } | 'initial-import'
+type Transition = { symbols: string[]; status: Target['review_status'] | 'remove' } | 'initial-import'
 
 // Only an explicit review action may change an existing stage. Automatic writers can add drafts.
 function checkTransition(before: State, after: State, action?: Transition) {
@@ -94,14 +94,14 @@ function checkTransition(before: State, after: State, action?: Transition) {
   for (const [symbol, prior] of previous) {
     const target = next.get(symbol)
     if (target?.review_status === prior.review_status) continue
-    if (action?.symbol !== symbol || action.status !== (target?.review_status ?? 'remove'))
+    if (!action?.symbols.includes(symbol) || action.status !== (target?.review_status ?? 'remove'))
       throw new Conflict('标的阶段发生变化，请重新核对 ' + symbol)
   }
   for (const [symbol, t] of next) {
     if (!previous.has(symbol) && t.review_status !== 'draft') throw Error('新研究必须先进入候选')
   }
-  if (action && next.get(action.symbol)?.review_status === 'verified')
-    invalidateWatch(after, action.symbol, after.revision)
+  for (const symbol of action?.symbols ?? [])
+    if (next.get(symbol)?.review_status === 'verified') invalidateWatch(after, symbol, after.revision)
 }
 
 function invalidateWatch(state: State, symbol: string, revision: number) {
@@ -249,6 +249,38 @@ export function update(
   const s = load()
   if (s.revision !== revision) throw new Conflict('工作台已更新，请重新打开标的')
   const t = find(s, symbol)
+  applyReview(s, t, status, changes, plan)
+  return commit(s, revision, undefined, { symbols: [t.symbol], status })
+}
+
+export function reviewBatch(
+  raw: string[],
+  revision: number,
+  from: Target['review_status'],
+  status: Target['review_status'] | 'remove',
+) {
+  const s = load()
+  if (s.revision !== revision || from === status) throw new Conflict('研究阶段已变化，请刷新后重试')
+  const symbols = [...new Set(raw.map((x) => ticker(x).symbol))]
+  if (!symbols.length) throw Error('请选择研究标的')
+  for (const symbol of symbols) {
+    const t = find(s, symbol)
+    if (t.review_status !== from) throw new Conflict(symbol + ' 已不在原阶段，请刷新')
+    if (status === 'remove' && presets.some((p) => p.symbol === symbol))
+      throw Error(symbol + ' 是预置标的，请单独恢复预置')
+    applyReview(s, t, status)
+  }
+  return commit(s, revision, undefined, { symbols, status })
+}
+
+// A batch changes the stage only. Preserve the user's calibrated model exactly.
+function applyReview(
+  s: State,
+  t: Target,
+  status: Target['review_status'] | 'remove',
+  changes?: Changes,
+  plan?: Plan,
+) {
   s.custom = s.custom.filter((c) => c.symbol !== t.symbol)
   if (status === 'remove') {
     if (t.source === 'preset') throw Error('预置标的不可移除')
@@ -265,7 +297,7 @@ export function update(
   } else {
     const q = s.quotes[t.quote_code]
     if (status === 'verified' && (!q || isHistorical(q))) throw Error('请先刷新行情，再转入终审')
-    const next = applyPlan(t, changes, plan, s.macro)
+    const next = changes ? applyPlan(t, changes, plan, s.macro) : t
     s.custom.push({
       ...next,
       edited: true,
@@ -274,9 +306,24 @@ export function update(
       verified_at: status === 'verified' ? now() : undefined,
     })
   }
-  return commit(s, revision, undefined, { symbol: t.symbol, status })
 }
-export function latestScan(state = load()) {
+
+export function changeScanList(symbols: string[], at: string, revision: number, restore: boolean) {
+  const state = load()
+  const scan = read<Scan | null>('runs/latest_scan.json', null)
+  if (!scan || scan.generated_at !== at || state.revision !== revision)
+    throw new Conflict('扫描或研究已更新，请刷新')
+  const rows = new Set([...scan.passed, ...scan.rejected].map((r) => symbolKey(r.symbol)))
+  const hidden = new Set(state.dismissedScan?.at === at ? state.dismissedScan.symbols : [])
+  for (const symbol of symbols.map(symbolKey)) {
+    if (!rows.has(symbol)) throw Error('标的不在本次扫描中')
+    if (restore) hidden.delete(symbol)
+    else hidden.add(symbol)
+  }
+  state.dismissedScan = { at, symbols: [...hidden] }
+  return commit(state, revision)
+}
+export function latestScan(state = load(), dismissed = false) {
   const sheet = read<Scan | null>('runs/latest_scan.json', null)
   if (!sheet) return null
   const ratings = loadExternalRatings()
@@ -305,6 +352,9 @@ export function latestScan(state = load()) {
     }
   }
   if (sheet.passed.some((r) => r.rebuilt)) rankPassed(sheet.passed)
+  const hidden = new Set(state.dismissedScan?.at === sheet.generated_at ? state.dismissedScan.symbols : [])
+  sheet.passed = sheet.passed.filter((r) => hidden.has(r.symbol) === dismissed)
+  sheet.rejected = sheet.rejected.filter((r) => hidden.has(r.symbol) === dismissed)
   return sheet
 }
 export function fromScan(row: ScanRow, sheet: Scan, state: State) {
@@ -498,22 +548,32 @@ export async function refresh() {
 }
 
 // One-click batch import of top undervalued passed candidates from the latest scan (no paid LLM calls).
-export function addBatchFromScan(opts?: { symbols?: string[]; limit?: number }) {
+export function addBatchFromScan(opts?: {
+  symbols?: string[]
+  limit?: number
+  at?: string
+  revision?: number
+}) {
   const state = load()
   const sheet = latestScan(state)
+  if (
+    (opts?.at && opts.at !== sheet?.generated_at) ||
+    (opts?.revision !== undefined && opts.revision !== state.revision)
+  )
+    throw new Conflict('扫描或研究已更新，请刷新')
   if (!sheet?.passed.length) throw Error('尚无可用的扫描结果，请先运行财务扫描')
   const existing = targets(state)
   const ratings = loadExternalRatings()
   const removed = new Set(state.removedSymbols)
+  const selected = new Set(opts?.symbols?.map(symbolKey))
   const chosen = opts?.symbols?.length
-    ? sheet.passed.filter(
-        (r) => opts.symbols!.some((s) => symbolKey(s) === r.symbol) && !existing.has(r.symbol),
-      )
+    ? sheet.passed.filter((r) => selected.has(r.symbol) && !existing.has(r.symbol))
     : sheet.passed
         .filter(
           (r) =>
             !existing.has(r.symbol) &&
             !removed.has(r.symbol) &&
+            !r.valuation_error &&
             (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
         )
         .slice(0, Math.max(1, Math.min(20, opts?.limit ?? 5)))
@@ -586,11 +646,13 @@ export async function syncReport(rawSymbol: string, revision: number) {
 }
 
 // Batch-sync all unimported convertible reports into drafts and refresh outdated unmodified report models.
-export async function syncAllReports() {
+export async function syncAllReports(selection?: { symbols: string[]; revision: number }) {
   const state = load()
+  if (selection && selection.revision !== state.revision) throw new Conflict('研究已更新，请刷新')
+  const selected = selection && new Set(selection.symbols.map(symbolKey))
   const existingMap = targets(state)
   const removed = new Set(state.removedSymbols)
-  const manifest = await reportCatalog()
+  const manifest = await reportCatalog(selected)
   const ratings = loadExternalRatings()
   const imported: string[] = []
   const updated: string[] = []
@@ -606,7 +668,7 @@ export async function syncAllReports() {
     } catch {
       continue
     }
-    if (removed.has(sym)) {
+    if (selected ? existingMap.has(sym) : removed.has(sym)) {
       skipped.push(sym)
       continue
     }
@@ -701,6 +763,7 @@ export async function syncAllReports() {
     if (item.isUpdate) updated.push(item.target.symbol)
     else imported.push(item.target.symbol)
   }
+  if (selected) state.removedSymbols = state.removedSymbols?.filter((s) => !imported.includes(s))
   const manifestDates = await manifestDateMap(state)
   const report = commit(state, state.revision, { ratings, manifestDates })
   return { imported, updated, skipped, monitor: report }

@@ -6,7 +6,7 @@ import type { AnalysisTask } from '../services/tasks.js'
 import type { Monitor } from '../screener/portfolio.js'
 
 export type Listing = ReportListing
-export type Admin = { targets: AnalysisTask[]; pendingDeletions: string[] }
+export type Admin = { version?: string; targets: AnalysisTask[]; pendingDeletions: string[] }
 export type Open = (symbol: string) => void
 export type Add = (symbol: string, source: 'scan' | 'live' | 'report') => void
 export type Saved = (data: Monitor, message: string) => void
@@ -105,6 +105,19 @@ export function Modal({
 
 export type Col<T> = [string, (row: T) => ReactNode, ((row: T) => number | string | null | undefined)?]
 type Item = { symbol: string; name?: string | null; market?: string | null }
+export type Batch<T> = {
+  label: string
+  can?: (row: T) => boolean
+  confirm?: (rows: T[]) => string
+  danger?: boolean
+  run: (rows: T[]) => Promise<string>
+}
+export const queueAnalysis = async (rows: Item[]) => {
+  const { created } = await api<{ created: number }>('admin/targets/batch', {
+    symbols: rows.map((r) => r.symbol),
+  })
+  return '已加入待分析 ' + created + ' 只，已存在 ' + (rows.length - created) + ' 只。请到报告与分析手动启动。'
+}
 export function Table<T extends Item>({
   rows,
   columns,
@@ -115,6 +128,8 @@ export function Table<T extends Item>({
   onReset,
   title,
   rowKey,
+  batches,
+  scope,
   compact = false,
   open,
 }: {
@@ -127,6 +142,8 @@ export function Table<T extends Item>({
   onReset?: () => void
   title?: ReactNode
   rowKey?: (row: T) => string
+  batches?: Batch<T>[]
+  scope?: string | number
   compact?: boolean
   open?: Open
 }) {
@@ -145,6 +162,10 @@ export function Table<T extends Item>({
     }
   }
   const markets = [...new Set(rows.map(group).filter(Boolean))]
+  useEffect(() => {
+    if (market && !markets.includes(market)) setMarket('')
+    if (filter && !filters?.[filter]) setFilter('')
+  }, [market, filter, markets, filters])
   const data = rows.filter(
     (r) =>
       (!market || market === group(r)) &&
@@ -152,6 +173,49 @@ export function Table<T extends Item>({
       ((r.symbol + ' ' + r.name).toLowerCase().includes(query.trim().toLowerCase()) ||
         symbolKey(r.symbol) === symbolKey(query.trim())),
   )
+  const keyOf = rowKey ?? ((r: T) => r.symbol)
+  const [picked, setPicked] = useState(new Set<string>())
+  const [working, setWorking] = useState('')
+  const [feedback, setFeedback] = useState('')
+  const selected = data.filter((r) => picked.has(keyOf(r)))
+  const all = !!data.length && selected.length === data.length
+  const visibleKeys = batches ? JSON.stringify(data.map(keyOf)) : ''
+  useEffect(() => {
+    setPicked((prev) => (prev.size ? new Set() : prev))
+  }, [query, market, filter, scope, visibleKeys])
+  async function perform(batch: Batch<T>, rows: T[]) {
+    if (working || !rows.length) return
+    const skip = selected.length - rows.length
+    if (
+      batch.confirm &&
+      !confirm(
+        batch.confirm(rows) +
+          '\n' +
+          rows
+            .slice(0, 15)
+            .map((r) => r.symbol)
+            .join('、') +
+          (rows.length > 15 ? ' 等' : '') +
+          (skip ? '\n另外 ' + skip + ' 项不适用，不会变更。' : ''),
+      )
+    )
+      return
+    setWorking(batch.label)
+    setFeedback('')
+    try {
+      const result = await batch.run(rows)
+      setFeedback(result + (skip ? ' · 跳过不适用的 ' + skip + ' 项' : ''))
+      setPicked(new Set())
+    } catch (e) {
+      setFeedback(errorText(e))
+    } finally {
+      setWorking('')
+    }
+  }
+  const headers = columns.map((c) => c[0]).join('|')
+  useEffect(() => {
+    setSort(-1)
+  }, [headers])
   const key = columns[sort]?.[2]
   if (key)
     data.sort((a, b) => {
@@ -182,7 +246,7 @@ export function Table<T extends Item>({
               onChange={(e) => setQuery(e.target.value)}
             />
           </label>
-          {markets.length > 1 && (
+          {(markets.length > 1 || market) && (
             <select aria-label="市场" value={market} onChange={(e) => setMarket(e.target.value)}>
               <option value="">全部市场</option>
               {markets.map((m) => (
@@ -227,7 +291,9 @@ export function Table<T extends Item>({
             onClick={() => {
               setQuery('')
               setMarket('')
-              setFilter('')
+              setFilter(defaultFilter)
+              setPicked(new Set())
+              setFeedback('')
               setSort(-1)
               onReset?.()
             }}
@@ -235,6 +301,45 @@ export function Table<T extends Item>({
             重置
           </button>
           <small id="count">{data.length} 条</small>
+        </div>
+      )}
+      {batches && (!!data.length || working || feedback) && (
+        <div className="batch-bar inline" role="group" aria-label="批量操作">
+          {!!data.length && (
+            <label className="pick">
+              <input
+                type="checkbox"
+                aria-label="全选筛选结果"
+                checked={all}
+                ref={(el) => {
+                  if (el) el.indeterminate = !!selected.length && !all
+                }}
+                disabled={!!working}
+                onChange={() => setPicked(all ? new Set() : new Set(data.map(keyOf)))}
+              />
+              {selected.length ? '已选 ' + selected.length + ' / ' + data.length : '全选筛选结果'}
+            </label>
+          )}
+          {!!selected.length &&
+            batches.map((b) => {
+              const rows = b.can ? selected.filter(b.can) : selected
+              return (
+                <button
+                  key={b.label}
+                  className={b.danger ? 'negative' : ''}
+                  disabled={!!working || !rows.length}
+                  onClick={() => perform(b, rows)}
+                >
+                  {b.label} · {rows.length}
+                </button>
+              )
+            })}
+          {!!selected.length && (
+            <button className="link" disabled={!!working} onClick={() => setPicked(new Set())}>
+              清空选择
+            </button>
+          )}
+          {(working || feedback) && <small role="status">{working ? working + '中…' : feedback}</small>}
         </div>
       )}
       {!data.length ? (
@@ -261,15 +366,36 @@ export function Table<T extends Item>({
             <tbody>
               {data.map((r) => (
                 <tr
-                  key={rowKey ? rowKey(r) : r.symbol}
+                  key={keyOf(r)}
+                  className={picked.has(keyOf(r)) ? 'selected-row' : undefined}
                   data-row={open ? r.symbol : undefined}
                   onClick={(e) => {
-                    if (!(e.target as HTMLElement).closest('button,a,summary,details')) open?.(r.symbol)
+                    if (!(e.target as HTMLElement).closest('button,a,summary,details,input,label,select'))
+                      open?.(r.symbol)
                   }}
                 >
-                  {columns.map(([label, cell]) => (
+                  {columns.map(([label, cell], i) => (
                     <td key={label} data-label={label}>
-                      {cell(r)}
+                      {batches && i === 0 ? (
+                        <div className="pick-cell">
+                          <label className="pick">
+                            <input
+                              type="checkbox"
+                              disabled={!!working}
+                              aria-label={'选择 ' + keyOf(r)}
+                              checked={picked.has(keyOf(r))}
+                              onChange={() => {
+                                const next = new Set(picked)
+                                if (!next.delete(keyOf(r))) next.add(keyOf(r))
+                                setPicked(next)
+                              }}
+                            />
+                          </label>
+                          <div>{cell(r)}</div>
+                        </div>
+                      ) : (
+                        cell(r)
+                      )}
                     </td>
                   ))}
                 </tr>

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { analyzeRiskModule, analyzeSymbol } from './analyzer.js'
 import { forensicBriefFor } from '../screener/service.js'
 import { symbolKey } from '../screener/model.js'
@@ -5,11 +6,12 @@ import type { ReviewSource } from '../lib/review.js'
 import { deleteAnalysis, pushAnalyses, readAnalysis, saveAnalysis } from './repository.js'
 import {
   createTask,
+  createTasks,
   getTask,
   listPendingDeletions,
   listTasks,
   markChangesPublished,
-  removeTask,
+  removeTasks,
   updateTask,
 } from './tasks.js'
 
@@ -42,14 +44,19 @@ let pushActive = false
 const changing = new Set<string>()
 
 // Reserve before the first await, including for alternate exchange spellings.
-async function withTarget<T>(symbol: string, run: () => Promise<T>, Failure: new (message: string) => Error) {
-  const key = symbolKey(symbol)
-  if (pushActive || changing.has(key)) throw new Failure('正在发布或处理该标的，请稍后再试。')
-  changing.add(key)
+async function withTarget<T>(
+  symbol: string | string[],
+  run: () => Promise<T>,
+  Failure: new (message: string) => Error,
+) {
+  const keys = (typeof symbol === 'string' ? [symbol] : symbol).map(symbolKey)
+  if (pushActive || keys.some((key) => changing.has(key)))
+    throw new Failure('正在发布或处理该标的，请稍后再试。')
+  for (const key of keys) changing.add(key)
   try {
     return await run()
   } finally {
-    changing.delete(key)
+    for (const key of keys) changing.delete(key)
   }
 }
 
@@ -168,6 +175,9 @@ const drainQueue = async () => {
   }
 }
 
+export const addTasks = (symbols: string[]) =>
+  withTarget(symbols, () => createTasks(symbols), AnalysisAlreadyRunningError)
+
 export const addTask = (symbol: string) =>
   withTarget(symbol, () => createTask(symbol), AnalysisAlreadyRunningError)
 
@@ -203,35 +213,55 @@ const enqueue = (raw: string, mode: JobMode) =>
 export const enqueueAnalysis = async (symbol: string) => enqueue(symbol, 'full')
 export const enqueueRiskAnalysis = async (symbol: string) => enqueue(symbol, 'risk')
 
-export const deleteTarget = (raw: string) =>
+export async function adminSnapshot() {
+  const [targets, pendingDeletions] = await Promise.all([listTasks(), listPendingDeletions()])
+  const version = createHash('sha256')
+    .update(JSON.stringify([targets, pendingDeletions]))
+    .digest('hex')
+  return { targets, pendingDeletions, version }
+}
+
+export const deleteTargets = (raw: string[], version?: string) =>
   withTarget(
     raw,
     async () => {
-      const task = await getTask(raw)
-      if (!task) throw new TargetDeletionUnavailableError('标的不存在。')
-      if (task.status === 'analyzing') {
-        throw new TargetDeletionUnavailableError('该标的正在分析，请完成后再删除。')
+      const snapshot = await adminSnapshot()
+      if (version !== undefined && version !== snapshot.version)
+        throw new TargetDeletionUnavailableError('分析列表已变化，请刷新后核对。')
+      const tasks = raw.map((symbol) => {
+        const task =
+          snapshot.targets.find((t) => t.symbol === symbol) ??
+          snapshot.targets.find((t) => symbolKey(t.symbol) === symbolKey(symbol))
+        if (!task || task.status === 'analyzing')
+          throw new TargetDeletionUnavailableError('标的不存在或正在分析。')
+        return task
+      })
+      const symbols = [...new Set(tasks.map((t) => t.symbol))]
+      const deletion = await deleteAnalysis(symbols, () => removeTasks(symbols))
+      return {
+        symbol: symbols[0],
+        count: symbols.length,
+        removedAnalysis: deletion.removed,
+        pendingPush: tasks.some((t) => !!t.lastPublishedAt),
       }
-
-      const symbol = task.symbol
-      const pendingPush = Boolean(task.lastPublishedAt)
-      const deletion = await deleteAnalysis(symbol, () => removeTask(symbol, pendingPush))
-      return { symbol, removedAnalysis: deletion.removed, pendingPush }
     },
     TargetDeletionUnavailableError,
   )
 
-export const pushPendingAnalyses = async () => {
+export const deleteTarget = (raw: string) => deleteTargets([raw])
+
+export const pushPendingAnalyses = async (version?: string) => {
   if (pushActive || changing.size) throw new PublishUnavailableError('正在处理标的或批量推送，请稍后再试。')
   pushActive = true
   try {
-    const tasks = await listTasks()
+    const { targets: tasks, pendingDeletions: deletedSymbols, version: current } = await adminSnapshot()
+    if (version !== undefined && version !== current)
+      throw new PublishUnavailableError('待发布内容已变化，请刷新后核对。')
     if (tasks.some((task) => task.status === 'analyzing')) {
       throw new PublishUnavailableError('仍有标的正在分析，请全部完成后再推送。')
     }
 
     const symbols = tasks.filter((task) => task.pendingPush).map((task) => task.symbol)
-    const deletedSymbols = await listPendingDeletions()
     if (symbols.length === 0 && deletedSymbols.length === 0) {
       return { pushed: false, count: 0, symbols: [], deletedSymbols: [] }
     }

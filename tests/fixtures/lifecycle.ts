@@ -6,14 +6,22 @@ import {
   createTask,
   getTask,
   updateTask,
-  removeTask,
+  removeTasks,
   listTasks,
   initializeTasks,
   listPendingDeletions,
   recoverInterruptedTasks,
   markChangesPublished,
 } from '../../src/services/tasks.js'
-import { addTask, deleteTarget, enqueueAnalysis, pushPendingAnalyses } from '../../src/services/jobs.js'
+import {
+  addTask,
+  addTasks,
+  adminSnapshot,
+  deleteTargets,
+  deleteTarget,
+  enqueueAnalysis,
+  pushPendingAnalyses,
+} from '../../src/services/jobs.js'
 import { commit, load, update, insert, syncAllReports, Conflict } from '../../src/screener/service.js'
 import { presets, targets } from '../../src/screener/portfolio.js'
 import { watchView, changeWatch } from '../../src/screener/watch-service.js'
@@ -67,14 +75,14 @@ assert.deepEqual(
   (await readManifest()).targets.map((t) => t.symbol),
   ['EXAMPLE', 'FIVE', 'FOUR', 'THREE'],
 )
-const files = ['index.json', 'targets/EXAMPLE.json']
+const files = ['index.json', 'targets/EXAMPLE.json', 'targets/FIVE.json']
 const snapshot = () =>
   Promise.all(files.map((f) => readFile(path.join(frontendRepoPath, 'public/data', f), 'utf8')))
 const saved = await snapshot()
 const fail = async () => {
   throw Error('write failed')
 }
-await assert.rejects(deleteAnalysis('EXAMPLE', fail), /write failed/)
+await assert.rejects(deleteAnalysis(['EXAMPLE', 'FIVE'], fail), /write failed/)
 assert.deepEqual(await snapshot(), saved)
 await assert.rejects(
   saveAnalysis({ ...report('EXAMPLE'), thesis: { oneLine: 'changed' } }, fail),
@@ -95,7 +103,7 @@ assert.equal((await getTask('00700.HK'))?.symbol, '0700.HK')
 await assert.rejects(updateTask('0700.HK', { status: 'ready' }))
 await updateTask('0700.HK', { status: 'analyzing' })
 await assert.rejects(updateTask('0700.HK', { status: 'analyzing' }))
-await assert.rejects(removeTask('0700.HK', true))
+await assert.rejects(removeTasks(['0700.HK']))
 await recoverInterruptedTasks()
 assert.equal((await getTask('00700.HK'))?.status, 'failed')
 await updateTask('0700.HK', { status: 'analyzing' })
@@ -124,4 +132,16 @@ await initializeTasks()
 assert.equal((await getTask('FIVE'))?.lastPublishedAt, null)
 assert.equal((await getTask('FIVE'))?.pendingPush, true)
 await deleteTarget('FIVE')
+assert.deepEqual(await listPendingDeletions(), [])
+const prior = await adminSnapshot()
+const added = await addTasks(['0700.HK', '00700.HK', 'NEWONE'])
+assert.equal(added.filter((r) => r.created).length, 2)
+await assert.rejects(deleteTargets(['NEWONE', '0700.HK'], prior.version))
+assert.ok(await getTask('NEWONE'))
+const current = await adminSnapshot()
+await assert.rejects(deleteTargets(['NEWONE', 'NONE'], current.version))
+assert.equal((await adminSnapshot()).version, current.version)
+const deletion = deleteTargets(['NEWONE', '00700.HK'], current.version)
+await assert.rejects(pushPendingAnalyses())
+assert.equal((await deletion).count, 2)
 assert.deepEqual(await listPendingDeletions(), [])

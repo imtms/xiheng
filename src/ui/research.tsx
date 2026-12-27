@@ -183,7 +183,7 @@ export function Research({
       setActionMsg(
         r.created === false
           ? `${t.symbol} 已在析衡分析列表中`
-          : `${t.symbol} 已加入「分析与发布」等待列表（需手动启动付费分析）`,
+          : `${t.symbol} 已加入「报告与分析」待分析列表（需手动启动付费分析）`,
       )
     } catch (e) {
       setActionMsg(errorText(e))
@@ -338,7 +338,7 @@ export function Research({
                     <Preview symbol={report.listing.symbol} />
                   ) : (
                     <button className="link" disabled={busy} onClick={queueDeepAnalysis}>
-                      加入深度分析
+                      加入待分析
                     </button>
                   )}
                   <button className="link" disabled={busy} onClick={syncFinancials}>

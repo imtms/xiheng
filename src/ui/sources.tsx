@@ -5,6 +5,7 @@ import { figureColumns, Evidence } from './comparison.js'
 import type { Scan, ScanRow } from '../screener/market.js'
 import {
   api,
+  queueAnalysis,
   convertible,
   date,
   priceDay,
@@ -23,7 +24,9 @@ import {
 
 import type { Monitor } from '../screener/portfolio.js'
 export type Actions = {
+  queue: { known: Set<string>; add: typeof queueAnalysis }
   compare: Open
+  revision?: number
   existing: Set<string>
   removed: Set<string>
   open: Open
@@ -31,105 +34,10 @@ export type Actions = {
   busy: boolean
   onMonitor?: (next: Monitor, msg: string) => void
 }
-export function Library({
-  reports,
-  existing,
-  removed,
-  open,
-  add,
-  busy,
-  onMonitor,
-  compare,
-}: { reports: Listing[] } & Actions) {
-  const [syncing, setSyncing] = useState(false)
-  const [error, setError] = useState('')
-  const known = (r: Listing) => existing.has(symbolKey(r.symbol))
-  const unimportedCount = reports.filter((r) => !known(r) && !removed.has(r.key) && convertible(r)).length
-  async function syncAll() {
-    if (syncing) return
-    setSyncing(true)
-    setError('')
-    try {
-      const res = await api<{ imported: string[]; updated: string[]; monitor: Monitor }>('reports/sync-all', {})
-      onMonitor?.(res.monitor, `已一键同步：新带入 ${res.imported.length} 只，更新 ${res.updated.length} 只`)
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setSyncing(false)
-    }
-  }
-  return (
-    <Table<Listing>
-      rows={reports}
-      open={compare}
-      title={
-        <div className="head between wrap">
-          <div>
-            <h2>析衡报告</h2>
-            {error && (
-              <p className="negative" role="alert">
-                {error}
-              </p>
-            )}
-            <small>严格 DCF · 原估值日快照 · 点击标的对照来源</small>
-          </div>
-          <button className="primary" disabled={busy || syncing} onClick={syncAll}>
-            {syncing ? '正在同步…' : `一键同步新/更新报告${unimportedCount ? ` (${unimportedCount})` : ''}`}
-          </button>
-        </div>
-      }
-      filters={{
-        可带入: (r) => !known(r) && convertible(r),
-        已在研究: known,
-        仅查阅: (r) => !known(r) && !convertible(r),
-        '隐含 IRR > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
-      }}
-      columns={[
-        ['标的', (r) => <Stock item={{ ...r, symbol: r.key }} open={compare} />, (r) => r.key],
-        ['分析日', (r) => date(r.analyzedAt), (r) => r.analyzedAt],
-        ...figureColumns<Listing>((r) => priceDay(r.priceDate)),
-        [
-          '情景目标价',
-          (r) => (
-            <>
-              {num(r.expectedValue)}
-              <small className="company">{r.holdingYears ? r.holdingYears + ' 年' : ''}</small>
-            </>
-          ),
-          (r) => r.expectedValue,
-        ],
-        [
-          '下次复核',
-          (r) => (
-            <span className={isReviewDue(r.nextReviewAt || null) ? 'negative' : ''}>
-              {date(r.nextReviewAt)}
-            </span>
-          ),
-          (r) => r.nextReviewAt,
-        ],
-        [
-          '',
-          (r) => (
-            <div className="inline end">
-              <Preview symbol={r.symbol} />
-              {known(r) ? (
-                <button onClick={() => open(r.symbol)}>打开研究</button>
-              ) : convertible(r) ? (
-                <button disabled={busy} onClick={() => add(r.symbol, 'report')}>
-                  {removed.has(r.key) ? '重新带入' : '带入候选'}
-                </button>
-              ) : (
-                <small title="缺少可用严格 DCF 或暂不支持该市场">仅查阅</small>
-              )}
-            </div>
-          ),
-        ],
-      ]}
-    />
-  )
-}
 type Job = { running: boolean; done: number; total: number; error: string }
-export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actions) {
+export function Scanner({ queue, existing, open, add, busy, onMonitor, compare, revision }: Actions) {
+  const [dismissed, setDismissed] = useState(false)
+  const [hidden, setHidden] = useState(0)
   const [extended, setExtended] = useState(false)
   const [scan, setScan] = useState<Scan | null>(null),
     [job, setJob] = useState<Job>(),
@@ -138,15 +46,45 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
     [ratingMsg, setRatingMsg] = useState(''),
     [queueMsg, setQueueMsg] = useState('')
   async function load() {
-    const data = await api<{ scan: Scan | null; job: Job }>('scan')
+    const data = await api<{ scan: Scan | null; job: Job; dismissed: number }>(
+      'scan' + (dismissed ? '?dismissed=1' : ''),
+    )
     setScan(data.scan)
+    setHidden(data.dismissed)
+    if (dismissed && !data.dismissed) setDismissed(false)
     setJob(data.job)
     setError('')
+  }
+  async function changeList(rs: ScanRow[]) {
+    const next = await api<Monitor>('scan/batch', {
+      at: scan?.generated_at,
+      revision,
+      symbols: rs.map((r) => r.symbol),
+      restore: dismissed,
+    })
+    const msg = (dismissed ? '已恢复 ' : '已移出本次扫描 ') + rs.length + ' 只'
+    onMonitor?.(next, msg)
+    await load()
+    return msg
+  }
+  async function importRows(rs: ScanRow[]) {
+    const result = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', {
+      at: scan?.generated_at,
+      revision,
+      symbols: rs.map((r) => r.symbol),
+    })
+    const msg = '已加入候选 ' + result.added.length + ' 只，未带入 ' + (rs.length - result.added.length) + ' 只'
+    onMonitor?.(result.monitor, msg)
+    return msg
   }
   async function batchImport() {
     setQueueMsg('正在批量导入低估候选…')
     try {
-      const res = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', { limit: 5 })
+      const res = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', {
+        limit: 5,
+        at: scan?.generated_at,
+        revision,
+      })
       if (res.added.length) {
         onMonitor?.(res.monitor, `已一键导入 ${res.added.length} 只低估候选：${res.added.join('、')}`)
         setQueueMsg(`已一键导入 ${res.added.length} 只：${res.added.join('、')}`)
@@ -176,21 +114,15 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
     }
   }
   async function sendToAdmin(sym: string) {
-    setQueueMsg('')
     try {
-      const r = await api<{ created?: boolean }>('admin/targets', { symbol: sym })
-      setQueueMsg(
-        r.created === false
-          ? `${sym} 已在析衡分析列表中`
-          : `${sym} 已加入「分析与发布」等待列表（需手动启动付费分析）`,
-      )
+      setQueueMsg(await queue.add([{ symbol: sym }]))
     } catch (e) {
       setQueueMsg(errorText(e))
     }
   }
   useEffect(() => {
     load().catch((e) => setError(errorText(e)))
-  }, [])
+  }, [dismissed])
   useEffect(() => {
     if (!job?.running) return
     const timer = setInterval(async () => {
@@ -286,18 +218,34 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
         {stats && (
           <div className="between wrap">
             <p>
-              上次扫描 {scan?.generated_at}
+              原始扫描统计 {scan?.generated_at}
               {scan?.passed.some((r) => r.rebuilt)
                 ? ' · 旧快照补算' + (!scan.macro ? '（当前宏观参数）' : '')
                 : ''}{' '}
-              · 点击标的对照来源（{scan?.strict === false ? '宽松预警' : '严格硬否决'}）　指数池{' '}
+              · {dismissed ? '当前仅显示本次已移出的结果' : '点击标的对照来源'}（
+              {scan?.strict === false ? '宽松预警' : '严格硬否决'}）　指数池{' '}
               {Object.values(stats.universe_counts).reduce((a, b) => a + b, 0)}　计划{' '}
               {stats.scanned_target_count}
               {stats.skipped_by_cap_count ? ` · 市值跳过 ${stats.skipped_by_cap_count}` : ''} · 取得财报{' '}
               {stats.fetched_financials_count}　通过 {stats.passed_count}　未通过 {stats.rejected_count}
             </p>
-            {stats.passed_count > 0 && (
-              <button className="primary" disabled={busy} onClick={batchImport}>
+            {!!hidden && (
+              <button
+                aria-pressed={dismissed}
+                onClick={() => {
+                  setScan(null)
+                  setDismissed(!dismissed)
+                }}
+              >
+                {dismissed ? '返回扫描结果' : '已移出 · ' + hidden}
+              </button>
+            )}
+            {!dismissed && !!scan?.passed.length && (
+              <button
+                className="primary"
+                disabled={busy || job?.running || revision == null}
+                onClick={batchImport}
+              >
                 一键导入前 5 只低估候选
               </button>
             )}
@@ -306,9 +254,37 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
       </div>
       {scan && (
         <Table
-          open={compare}
-          key={scan.generated_at}
+          open={dismissed ? undefined : compare}
+          key={scan.generated_at + String(dismissed)}
           id="scanner-table"
+          scope={revision}
+          batches={
+            job?.running || revision == null
+              ? undefined
+              : dismissed
+                ? [{ label: '恢复到本次扫描', run: changeList }]
+                : [
+                    {
+                      label: '加入候选',
+                      can: (r) => r.passed && !r.valuation_error && !existing.has(symbolKey(r.symbol)),
+                      confirm: (rs) =>
+                        '将 ' + rs.length + ' 只通过初筛的标的加入候选？已移出研究的标的将重新加入。',
+                      run: importRows,
+                    },
+                    {
+                      label: '加入待分析',
+                      can: (r) => r.passed && !queue.known.has(symbolKey(r.symbol)),
+                      run: queue.add,
+                    },
+                    {
+                      label: '移出本次扫描',
+                      danger: true,
+                      confirm: (rs) =>
+                        '移出本次扫描中的 ' + rs.length + ' 只？可从已移出列表恢复，不影响已有研究或下次扫描。',
+                      run: changeList,
+                    },
+                  ]
+          }
           extra={
             <button aria-pressed={extended} onClick={() => setExtended(!extended)}>
               {extended ? '精简列' : '更多指标'}
@@ -323,9 +299,9 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
             未通过: (r) => !r.passed,
             存在预警: (r) => r.warnings.length > 0,
           }}
-          defaultFilter="已通过"
+          defaultFilter={dismissed ? '' : '已通过'}
           columns={[
-            ['标的', (r) => <Stock item={r} open={compare} />, (r) => r.symbol],
+            ['标的', (r) => <Stock item={r} open={dismissed ? undefined : compare} />, (r) => r.symbol],
             [
               '初估结论',
               (r) =>
@@ -386,7 +362,14 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
               '',
               (r) => (
                 <div className="inline end">
-                  {existing.has(symbolKey(r.symbol)) ? (
+                  {dismissed ? (
+                    <button
+                      disabled={!!job?.running}
+                      onClick={() => changeList([r]).catch((e) => setQueueMsg(errorText(e)))}
+                    >
+                      恢复
+                    </button>
+                  ) : existing.has(symbolKey(r.symbol)) ? (
                     <button className="link" onClick={() => open(r.symbol)}>
                       打开研究
                     </button>
@@ -397,11 +380,17 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
                   ) : (
                     '—'
                   )}
-                  {r.passed && (
-                    <button className="link" disabled={busy} onClick={() => sendToAdmin(r.symbol)}>
-                      送深度分析
-                    </button>
-                  )}
+                  {!dismissed &&
+                    r.passed &&
+                    (queue.known.has(symbolKey(r.symbol)) ? (
+                      <a href="#library" className="link">
+                        已在报告与分析
+                      </a>
+                    ) : (
+                      <button className="link" disabled={busy} onClick={() => sendToAdmin(r.symbol)}>
+                        加入待分析
+                      </button>
+                    ))}
                 </div>
               ),
             ],
@@ -411,200 +400,358 @@ export function Scanner({ existing, open, add, busy, onMonitor, compare }: Actio
     </>
   )
 }
-const labels = { waiting: '等待分析', analyzing: '分析中', ready: '已发布', failed: '分析失败' }
-export function Publishing({
+type Task = Admin['targets'][number]
+type RecordRow = Partial<Listing> & { symbol: string; report?: Listing; task?: Task }
+const labels = { waiting: '等待分析', analyzing: '分析中', ready: '分析完成', failed: '分析失败' }
+
+export function Library({
+  reports,
   admin: a,
   reload,
+  verified,
+  existing,
+  removed,
+  open,
+  add,
+  busy: loading,
+  onMonitor,
   compare,
-}: {
-  compare: Open
-  admin: Admin
-  reload: () => Promise<void>
-}) {
-  const [busy, setBusy] = useState(false),
-    [notice, setNotice] = useState(''),
-    [symbol, setSymbol] = useState('')
+  revision,
+}: Actions & { reports: Listing[]; admin: Admin; reload: () => Promise<void>; verified: Set<string> }) {
+  const [working, setWorking] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [symbol, setSymbol] = useState('')
+  const [more, setMore] = useState(false)
+  const busy = loading || working
   const pending = a.targets.filter((t) => t.pendingPush).length + a.pendingDeletions.length
-  const due = a.targets.filter((t) => isReviewDue(t.nextReviewAt)).length
-  async function run(path: string, success: string, confirmation?: string) {
+  const byKey = new Map(reports.map((r) => [r.key, r]))
+  const rows: RecordRow[] = a.targets.map((task) => {
+    const key = symbolKey(task.symbol)
+    const report = byKey.get(key)
+    byKey.delete(key)
+    return {
+      ...report,
+      symbol: task.symbol,
+      name: report?.name || task.name || '',
+      market: report?.market || task.market || '',
+      task,
+      report,
+    }
+  })
+  for (const report of byKey.values()) rows.push({ ...report, report })
+  const known = (r: RecordRow) => existing.has(symbolKey(r.symbol))
+  const research = (r: RecordRow) =>
+    verified.has(symbolKey(r.symbol))
+      ? '终审'
+      : known(r)
+        ? '候选'
+        : removed.has(symbolKey(r.symbol))
+          ? '已移出'
+          : '未加入'
+  const eligible = (r: RecordRow) => !!r.report && !known(r) && convertible(r.report)
+  const due = (r: RecordRow) => !!r.task?.hasAnalysis && isReviewDue(r.task.nextReviewAt)
+  const deleting = (r: RecordRow) => !!r.task && r.task.status !== 'analyzing'
+  async function run(fn: () => Promise<string>, confirmation?: string) {
     if (busy || (confirmation && !confirm(confirmation))) return
+    setWorking(true)
     setNotice('处理中…')
-    setBusy(true)
     try {
-      const result = await api<{ created?: boolean }>(
-        'admin/' + path,
-        path === 'targets' ? { symbol } : {},
-        path.startsWith('targets/') && path.split('/').length === 2 ? 'DELETE' : 'POST',
-      )
-      if (path === 'targets') setSymbol('')
-      setNotice(result.created === false ? '该代码已在列表中' : success)
+      setNotice(await fn())
       await reload()
     } catch (e) {
       setNotice(errorText(e))
     } finally {
-      setBusy(false)
+      setWorking(false)
     }
   }
+  async function sync(list?: RecordRow[]) {
+    const result = await api<{ imported: string[]; updated: string[]; monitor: Monitor }>(
+      list ? 'reports/add-batch' : 'reports/sync-all',
+      list ? { symbols: list.map((r) => r.symbol), revision } : {},
+    )
+    const msg =
+      '已加入候选 ' +
+      result.imported.length +
+      ' 只' +
+      (list
+        ? '，未带入 ' + (list.length - result.imported.length) + ' 只'
+        : '，更新未调整草稿 ' + result.updated.length + ' 只')
+    onMonitor?.(result.monitor, msg)
+    return msg
+  }
+  const deletePrompt = (rs: RecordRow[]) =>
+    '删除 ' +
+    rs.length +
+    ' 个任务及其本地报告？其中 ' +
+    rs.filter((r) => r.task?.lastPublishedAt).length +
+    ' 份已发布报告将在下次推送时下架。私人研究与观察保留。'
+  async function remove(rs: RecordRow[]) {
+    setWorking(true)
+    try {
+      const r = await api<{ count: number }>('admin/targets/remove-batch', {
+        version: a.version,
+        symbols: rs.map((r) => r.symbol),
+      })
+      await reload()
+      return '已删除 ' + r.count + ' 个任务'
+    } finally {
+      setWorking(false)
+    }
+  }
+  const newTask = async () => {
+    const symbols = symbol.split(/[，,、\s]+/).filter(Boolean)
+    if (!symbols.length) throw Error('请输入证券代码')
+    const msg = await queueAnalysis(symbols.map((symbol) => ({ symbol })))
+    setSymbol('')
+    return msg
+  }
   return (
-    <>
-      <div className="card padded">
-        <div className="between wrap">
-          <form
-            className="inline"
-            onSubmit={(e) => {
-              e.preventDefault()
-              run('targets', '已加入列表，等待手动启动分析')
-            }}
-          >
-            <input
-              aria-label="分析代码"
-              placeholder="证券代码"
-              value={symbol}
-              onChange={(e) => setSymbol(e.target.value)}
-              required
-              maxLength={24}
-            />
-            <button disabled={busy}>加入分析列表</button>
-          </form>
-          <button
-            className="primary"
-            disabled={busy || pending === 0 || a.targets.some((t) => t.status === 'analyzing')}
-            onClick={() =>
-              run(
-                'publish',
-                '推送已完成',
-                '确认向前端仓库推送全部 ' +
-                  pending +
-                  ' 项变更？包含 ' +
-                  a.pendingDeletions.length +
-                  ' 项删除。',
-              )
-            }
-          >
-            一次性推送 · {pending}
-          </button>
-        </div>
-        <p className="muted">
-          {a.targets.length} 个任务 · {due} 个到期复核 · 发布范围仅包含析衡报告
-          {a.pendingDeletions.length > 0 ? ' · 待删除 ' + a.pendingDeletions.join('、') : ''}
-        </p>
-        {notice && (
-          <p role="status" className="callout watch">
-            {notice}
+    <Table<RecordRow>
+      id="library-table"
+      scope={a.version}
+      rows={rows}
+      open={compare}
+      defaultFilter={location.hash === '#due' ? '到期复核' : location.hash === '#reports' ? '已有报告' : ''}
+      title={
+        <div className="padded">
+          <div className="between wrap">
+            <form
+              className="inline"
+              onSubmit={(e) => {
+                e.preventDefault()
+                run(newTask)
+              }}
+            >
+              <input
+                aria-label="分析代码"
+                placeholder="代码，可用逗号分隔"
+                value={symbol}
+                onChange={(e) => setSymbol(e.target.value)}
+                required
+              />
+              <button disabled={busy}>加入待分析</button>
+            </form>
+            <div className="inline">
+              <button
+                disabled={busy || revision == null}
+                onClick={() =>
+                  run(() => sync(), '将所有可导入的新报告加入候选并同步未调整草稿，跳过已移出和终审。继续？')
+                }
+              >
+                同步全部适用报告
+              </button>
+              <button
+                className="primary"
+                disabled={busy || !pending || a.targets.some((t) => t.status === 'analyzing')}
+                onClick={() =>
+                  run(
+                    async () => {
+                      await api('admin/publish', { version: a.version })
+                      return '推送已完成'
+                    },
+                    '向前端仓库推送全部 ' +
+                      pending +
+                      ' 项变更，含 ' +
+                      a.pendingDeletions.length +
+                      ' 项下架。继续？',
+                  )
+                }
+              >
+                推送全部变更 · {pending}
+              </button>
+            </div>
+          </div>
+          <p className="muted">
+            {reports.length} 份报告 · {rows.filter(due).length} 份到期复核 ·
+            估值按报告原日展示，推送只影响公开报告。私人候选与终审独立管理。
           </p>
-        )}
-      </div>
-      <Table
-        rows={a.targets}
-        filters={{
-          到期复核: (r) => isReviewDue(r.nextReviewAt),
-          待推送: (r) => r.pendingPush,
-          分析失败: (r) => r.status === 'failed',
-          等待分析: (r) => r.status === 'waiting',
-          分析中: (r) => r.status === 'analyzing',
-        }}
-        columns={[
-          [
-            '标的',
-            (r) => (
-              <Stock item={{ ...r, symbol: symbolKey(r.symbol) }} open={r.hasAnalysis ? compare : undefined} />
-            ),
-            (r) => r.symbol,
-          ],
-          [
-            '状态',
-            (r) => (
-              <>
+          {!!a.pendingDeletions.length && <p className="negative">待下架 {a.pendingDeletions.join('、')}</p>}
+          {notice && (
+            <p role="status" className="callout watch">
+              {notice}
+            </p>
+          )}
+        </div>
+      }
+      extra={
+        <button aria-pressed={more} onClick={() => setMore(!more)}>
+          {more ? '精简列' : '更多指标'}
+        </button>
+      }
+      batches={[
+        {
+          label: '加入候选',
+          can: (r) => !busy && revision != null && eligible(r),
+          confirm: (rs) => '从 ' + rs.length + ' 份严格 DCF 报告带入私人候选？曾移出的标的将重新加入。',
+          run: sync,
+        },
+        {
+          label: '删除任务与报告',
+          danger: true,
+          can: (r) => !busy && deleting(r),
+          confirm: deletePrompt,
+          run: remove,
+        },
+      ]}
+      filters={{
+        已有报告: (r) => !!r.report,
+        等待分析: (r) => r.task?.status === 'waiting',
+        分析中: (r) => r.task?.status === 'analyzing',
+        分析失败: (r) => r.task?.status === 'failed',
+        待推送: (r) => !!r.task?.pendingPush,
+        到期复核: due,
+        可带入: eligible,
+        已在研究: known,
+        仅查阅: (r) => !!r.report && !known(r) && !convertible(r.report),
+        '隐含 IRR > 10%': (r) => (r.dcfImpliedIrr ?? 0) > 10,
+      }}
+      columns={[
+        [
+          '标的',
+          (r) => (
+            <>
+              <Stock item={r} open={compare} />
+              <small>私人研究 · {research(r)}</small>
+            </>
+          ),
+          (r) => r.symbol,
+        ],
+        [
+          '分析与发布',
+          (r) => {
+            const t = r.task
+            return t ? (
+              <div className="task-cell">
                 <span
                   className={
-                    'badge ' + (r.status === 'failed' ? 'danger' : r.status === 'ready' ? 'positive' : 'watch')
+                    'badge ' + (t.status === 'failed' ? 'danger' : t.status === 'ready' ? 'positive' : 'watch')
                   }
                 >
-                  {r.status === 'ready' && r.pendingPush ? '分析完成' : labels[r.status]}
+                  {labels[t.status]}
                 </span>
-                {r.pendingPush && <b className="badge watch">待推送</b>}
-                {r.lastError && (
+                {t.pendingPush ? (
+                  <b className="badge watch">待推送</b>
+                ) : t.lastPublishedAt ? (
+                  <small> 已发布</small>
+                ) : null}
+                {t.lastError && (
                   <details className="detail">
                     <summary>查看错误</summary>
-                    {r.lastError}
+                    {t.lastError}
                   </details>
                 )}
-              </>
-            ),
-          ],
-          ['最近分析', (r) => date(r.lastAnalyzedAt), (r) => r.lastAnalyzedAt],
-          ['最近发布', (r) => date(r.lastPublishedAt), (r) => r.lastPublishedAt],
-          [
-            '复核安排',
-            (r) => (
+                <small className="company">
+                  {t.lastAnalyzedAt ? '分析 ' + date(t.lastAnalyzedAt) : '加入 ' + date(t.requestedAt)}
+                </small>
+              </div>
+            ) : (
+              <small>报告已入库</small>
+            )
+          },
+          (r) => r.task?.status,
+        ],
+        [
+          '复核安排',
+          (r) =>
+            r.task?.nextReviewAt ? (
               <details className="detail">
-                <summary className={isReviewDue(r.nextReviewAt) ? 'negative' : ''}>
-                  {isReviewDue(r.nextReviewAt)
-                    ? '逾期 ' + Math.floor((Date.now() - Date.parse(r.nextReviewAt!)) / 86400000) + ' 天 · '
+                <summary className={due(r) ? 'negative' : ''}>
+                  {due(r)
+                    ? '逾期 ' + Math.floor((Date.now() - Date.parse(r.task.nextReviewAt)) / 86400000) + ' 天 · '
                     : ''}
-                  {date(r.nextReviewAt)}
+                  {date(r.task.nextReviewAt)}
                 </summary>
-                {r.reviewSource === 'ai' ? '模型安排' : '季度兜底'} ·{' '}
-                <Evidence text={r.reviewReason || '完成分析后设置'} />
+                {r.task.reviewSource === 'ai' ? '模型安排' : '季度兜底'} ·{' '}
+                <Evidence text={r.task.reviewReason || ''} />
               </details>
+            ) : (
+              '—'
             ),
-            (r) => r.nextReviewAt,
-          ],
-          [
-            '',
-            (r) => {
-              const path = 'targets/' + encodeURIComponent(r.symbol),
-                disabled = busy || r.status === 'analyzing'
-              return (
+          (r) => r.task?.nextReviewAt,
+        ],
+        ...figureColumns<RecordRow>((r) => priceDay(r.priceDate)).filter(
+          ([label]) => more || ['基准估值', '基准隐含 IRR'].includes(label),
+        ),
+        ...(more
+          ? ([
+              [
+                '情景目标价',
+                (r) => (
+                  <>
+                    {num(r.expectedValue)}
+                    <small className="company">{r.holdingYears ? r.holdingYears + ' 年' : ''}</small>
+                  </>
+                ),
+                (r) => r.expectedValue,
+              ],
+              ['最近分析', (r) => date(r.task?.lastAnalyzedAt), (r) => r.task?.lastAnalyzedAt],
+              ['最近发布', (r) => date(r.task?.lastPublishedAt), (r) => r.task?.lastPublishedAt],
+            ] as Col<RecordRow>[])
+          : []),
+        [
+          '',
+          (r) => {
+            const t = r.task
+            const disabled = busy || !deleting(r)
+            const analyze = (risk: boolean) =>
+              run(
+                async () => {
+                  await api(
+                    'admin/targets/' + encodeURIComponent(r.symbol) + (risk ? '/analyze-risk' : '/analyze'),
+                    {},
+                  )
+                  return r.symbol + ' 已加入分析队列'
+                },
+                '确认使用付费模型' + (risk ? '重跑反方' : '分析') + ' ' + r.symbol + ' 并写入本地报告？',
+              )
+            return (
+              <div className="task-actions">
                 <div className="inline end">
-                  {r.hasAnalysis && <Preview symbol={r.symbol} />}
-                  <button
-                    disabled={disabled}
-                    onClick={() =>
-                      run(
-                        path + '/analyze',
-                        r.symbol + ' 已加入分析队列',
-                        '确认使用付费模型分析 ' + r.symbol + ' 并写入本地报告？',
-                      )
-                    }
-                  >
-                    {r.hasAnalysis ? '最新数据重析' : '启动分析'}
-                  </button>
-                  {r.hasAnalysis && (
-                    <button
-                      disabled={disabled}
-                      onClick={() =>
-                        run(
-                          path + '/analyze-risk',
-                          '已加入反方队列',
-                          '确认使用付费模型重跑 ' + r.symbol + ' 反方分析？',
-                        )
-                      }
-                    >
-                      重跑反方
+                  {r.report && <Preview symbol={r.report.symbol} />}
+                  {known(r) ? (
+                    <button onClick={() => open(r.symbol)}>打开研究</button>
+                  ) : eligible(r) ? (
+                    <button disabled={busy} onClick={() => add(r.symbol, 'report')}>
+                      {research(r) === '已移出' ? '重新带入' : '加入候选'}
+                    </button>
+                  ) : r.report ? (
+                    <small>仅查阅</small>
+                  ) : null}
+                  {t && !t.hasAnalysis && (
+                    <button disabled={disabled} onClick={() => analyze(false)}>
+                      启动分析
                     </button>
                   )}
-                  <button
-                    className="link negative"
-                    disabled={disabled}
-                    onClick={() =>
-                      run(
-                        path,
-                        '已删除本地任务',
-                        '删除 ' +
-                          r.symbol +
-                          ' 的任务及本地分析？已发布的内容将在下次推送时移除。私人研究会保留。',
-                      )
-                    }
-                  >
-                    删除
-                  </button>
                 </div>
-              )
-            },
-          ],
-        ]}
-      />
-    </>
+                {t && (
+                  <details>
+                    <summary>管理任务</summary>
+                    <div className="inline end">
+                      {t.hasAnalysis && (
+                        <>
+                          <button disabled={disabled} onClick={() => analyze(false)}>
+                            最新数据重析
+                          </button>
+                          <button disabled={disabled} onClick={() => analyze(true)}>
+                            重跑反方
+                          </button>
+                        </>
+                      )}
+                      <button
+                        className="link negative"
+                        disabled={disabled}
+                        onClick={() => run(() => remove([r]), deletePrompt([r]) + ' ' + r.symbol)}
+                      >
+                        删除任务与报告
+                      </button>
+                    </div>
+                  </details>
+                )}
+              </div>
+            )
+          },
+        ],
+      ]}
+    />
   )
 }

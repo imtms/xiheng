@@ -236,6 +236,14 @@ try {
   const scanned = (await screener('scan')).scan.passed[0]
   assert.ok(scanned.pw_val > 0)
   assert.equal((await screener('sources/DECK')).scan.row.base_val, scanned.base_val)
+  const dismiss = { at: freshAt, symbols: ['DECK'], revision: monAfter.revision, restore: false }
+  assert.equal((await post('scan/batch', { ...dismiss, at: 'stale' })).status, 409)
+  assert.equal((await post('scan/batch', dismiss)).status, 200)
+  assert.equal((await screener('scan')).scan.passed.length, 0)
+  assert.equal((await screener('scan?dismissed=1')).scan.passed[0].symbol, 'DECK')
+  assert.equal((await post('scan/batch', dismiss)).status, 409)
+  assert.equal((await post('watchlist/add-batch', { symbols: [] })).status, 400)
+  assert.equal((await post('scan/batch', { ...dismiss, revision: monAfter.revision + 1, restore: true })).status, 200)
   const batch = await (await post('watchlist/add-batch', { symbols: ['DECK'] })).json()
   assert.deepEqual(batch.added, ['DECK'])
   const deckDetail = await (await fetch(base + '/api/screener/target/DECK')).json()
@@ -295,6 +303,33 @@ try {
   assert.equal(reintroduced.draft_ranked.find((r: {symbol:string}) => r.symbol === 'DECK').review_status, 'draft')
   assert.equal((await fetch(base + '/data/screener/portfolio.json')).status, 404)
   assert.equal(await readFile(path.join(frontend, 'public/data/index.json'), 'utf8'), initialManifest)
+  // Reject a mixed-stage selection before any of its members are saved.
+  const promoteBatch = { revision: reintroduced.revision, symbols: ['DECK', 'LII'], from: 'draft', status: 'verified' }
+  assert.equal((await post('watchlist/batch', promoteBatch)).status, 409)
+  assert.equal((await screener('monitor')).revision, reintroduced.revision)
+  const promoted = await (await post('watchlist/batch', { ...promoteBatch, symbols: ['DECK'] })).json()
+  assert.ok(promoted.watchTargets.some((t: { symbol: string }) => t.symbol === 'DECK'))
+  const pausedItems = ['LII','CB'].map(symbol => ({symbol, ids: [promoted.observations.find((o: {symbol:string})=>o.symbol===symbol).sentinel_id]}))
+  const group = {revision:promoted.revision,action:'pause',items:pausedItems}
+  assert.equal((await post('watches/batch', {...group, items:[pausedItems[0], {symbol:'CB',ids:['absent']}]})).status,400)
+  assert.equal((await screener('monitor')).revision, promoted.revision)
+  const pausedGroup = await (await post('watches/batch',group)).json()
+  assert.equal((await post('watches/batch',group)).status,409)
+  for (const {symbol,ids} of pausedItems) {
+    const v=await screener('watch/'+symbol)
+    assert.equal(v.entries.find((e:{id:string})=>e.id===ids[0]).paused,true)
+    const result = await (await post('watch/'+symbol,{action:'batch',operation:'resume',ids,version:v.version})).json()
+    assert.equal(result.entries.find((e:{id:string})=>e.id===ids[0]).paused,false)
+  }
+  const demoteBatch={revision:pausedGroup.revision+2, symbols:['DECK','LII'],from:'verified',status:'draft'}
+  const returned=await (await post('watchlist/batch',demoteBatch)).json()
+  assert.ok(returned.draft_ranked.some((t:{symbol:string})=>t.symbol==='LII'))
+  assert.deepEqual((await screener('target/LII')).target.lab.plan,plan)
+  assert.equal((await post('watches/batch',{...group,revision:returned.revision})).status,409)
+  const drop={...promoteBatch,revision:returned.revision,status:'remove'}
+  assert.equal((await post('watchlist/batch',drop)).status,400)
+  assert.ok((await screener('monitor')).researchSymbols.includes('DECK'))
+  assert.equal((await post('watchlist/batch',{...drop,symbols:['DECK']})).status,200)
   const preview = await fetch(`${base}/preview/AAPL`, { redirect: 'manual' })
   assert.equal(preview.status, 302)
   assert.equal(preview.headers.get('location'), '/AAPL')

@@ -27,6 +27,12 @@ const edit = z.strictObject({ id: id.optional(), idea: id.optional(), rule: rule
 export const changeSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('save'), version, items: z.array(edit).min(1).max(12) }),
   z.strictObject({ action: z.enum(['pause', 'resume', 'remove']), version, id }),
+  z.strictObject({
+    action: z.literal('batch'),
+    operation: z.enum(['pause', 'resume', 'remove']),
+    version,
+    ids: z.array(id).min(1).max(40),
+  }),
 ])
 export const requestSchema = z.strictObject({
   version,
@@ -86,6 +92,40 @@ function lookup(entries: Entry[], key: string) {
 function key(r: Rule) {
   return condition(r).replace(/\s/g, '').toLowerCase()
 }
+function applyEntries(entries: Entry[], ids: string[], action: 'pause' | 'resume' | 'remove') {
+  for (const id of new Set(ids)) {
+    const e = lookup(entries, id)
+    if (action === 'remove') entries.splice(entries.indexOf(e), 1)
+    else e.paused = action === 'pause'
+  }
+}
+
+export function batchWatches(
+  revision: number,
+  action: 'pause' | 'resume' | 'remove',
+  items: { symbol: string; ids: string[] }[],
+) {
+  const state = load()
+  if (state.revision !== revision) throw new Conflict('观察数据已改变，请刷新后核对')
+  state.watches ??= {}
+  const touched = new Set<string>()
+  for (const item of items) {
+    const t = find(state, item.symbol)
+    if (t.review_status !== 'verified' || jobs.get(t.symbol)?.running || touched.has(t.symbol))
+      throw new Conflict(t.symbol + ' 不在终审、正在复核或重复选择，请刷新')
+    const book: Book = state.watches[t.symbol] ?? { ideas: [] }
+    const entries = entriesFor(t, book)
+    applyEntries(entries, item.ids, action)
+    book.entries = entries
+    book.revision = revision + 1
+    state.watches[t.symbol] = book
+    touched.add(t.symbol)
+  }
+  const result = commit(state, revision)
+  for (const symbol of touched) jobs.delete(symbol)
+  return result
+}
+
 export function changeWatch(symbol: string, p: z.infer<typeof changeSchema>) {
   const data = requireLatest(symbol, p.version)
   const { entries, book, t } = data
@@ -121,9 +161,8 @@ export function changeWatch(symbol: string, p: z.infer<typeof changeSchema>) {
       book.ideas = book.ideas.filter((i) => i.id !== idea && key(i.rule) !== key(rule))
     }
   } else {
-    const e = lookup(entries, p.id)
-    if (p.action === 'remove') entries.splice(entries.indexOf(e), 1)
-    else e.paused = p.action === 'pause'
+    if (p.action === 'batch') applyEntries(entries, p.ids, p.operation)
+    else applyEntries(entries, [p.id], p.action)
   }
   book.entries = entries
   write(data)

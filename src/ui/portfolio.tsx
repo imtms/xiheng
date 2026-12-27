@@ -19,6 +19,7 @@ import {
   type Listing,
   type Open,
 } from './common.js'
+import type { Actions } from './sources.js'
 import { figureColumns } from './comparison.js'
 import { WatchQueue } from './watch.js'
 import { Gate, businesses } from './research.js'
@@ -29,12 +30,18 @@ export function Ladder({
   rows,
   open,
   watch,
+  revision,
+  queue,
+  onMonitor,
   compact = false,
   draft = false,
 }: {
   rows: Row[]
   open: Open
   watch: Open
+  queue?: Actions['queue']
+  revision?: number
+  onMonitor?: (m: Monitor, msg: string) => void
   compact?: boolean
   draft?: boolean
 }) {
@@ -49,6 +56,7 @@ export function Ladder({
           {!compact && (
             <div className="inline">
               <small className="badge">{tierLabels[r.evidence_tier]}</small>
+              {r.preset && <small title="可退回候选或恢复预置，不可移出">预置</small>}
               {r.historical ? (
                 <small className="negative">历史价</small>
               ) : (
@@ -110,12 +118,60 @@ export function Ladder({
       </button>
     ),
   ])
+  async function change(rows: Row[], status: 'draft' | 'verified' | 'remove') {
+    const next = await api<Monitor>('watchlist/batch', {
+      revision,
+      from: draft ? 'draft' : 'verified',
+      status,
+      symbols: rows.map((r) => r.symbol),
+    })
+    const msg =
+      (status === 'remove' ? '已移出研究' : draft ? '已转入终审' : '已退回候选') + ' ' + rows.length + ' 只'
+    onMonitor?.(next, msg)
+    return msg
+  }
   const status = (r: Row) => r.draft_verdict || gateNames[r.gate_status]
   return (
     <Table
       rows={strict ? rows.filter((r) => r.strict_perp_irr_pct > 10) : rows}
       open={open}
-      onReset={() => setStrict(false)}
+      scope={revision}
+      batches={
+        compact || !queue
+          ? undefined
+          : [
+              draft
+                ? {
+                    label: '转入终审',
+                    can: (r) => !r.historical,
+                    confirm: (rs) =>
+                      '确认已逐只核验这 ' +
+                      rs.length +
+                      ' 只标的的财报、护城河和风险假设？将采用已保存参数，开启未暂停的观察条件。历史报价须先刷新。',
+                    run: (rs) => change(rs, 'verified'),
+                  }
+                : {
+                    label: '退回候选',
+                    confirm: (rs) => '退回 ' + rs.length + ' 只并停止跟踪？保留模型、观察条件和历史。',
+                    run: (rs) => change(rs, 'draft'),
+                  },
+              { label: '加入待分析', can: (r) => !queue.known.has(symbolKey(r.symbol)), run: queue.add },
+              {
+                label: '移出研究',
+                danger: true,
+                can: (r) => !r.preset,
+                confirm: (rs) =>
+                  '移出 ' +
+                  rs.length +
+                  ' 只研究并删除其私人模型、观察条件和历史？保留原报告。预置标的不可移出。',
+                run: (rs) => change(rs, 'remove'),
+              },
+            ]
+      }
+      onReset={() => {
+        setStrict(false)
+        setExtended(false)
+      }}
       compact={compact}
       columns={columns}
       filters={Object.fromEntries([...new Set(rows.map(status))].map((x) => [x, (r: Row) => status(r) === x]))}
@@ -182,7 +238,10 @@ export function Home({
   const updatedReports = allRows.filter((r) => r.report_updated)
   const staleRows = allRows.filter((r) => r.staleness_days != null && r.staleness_days > 120)
   const freshUndervalued = (scan?.passed || []).filter(
-    (r) => !existingSet.has(r.symbol) && (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
+    (r) =>
+      !r.valuation_error &&
+      !existingSet.has(r.symbol) &&
+      (r.draft_verdict === '初估值得精算' || (r.mos_pct ?? -100) >= 0),
   )
   const dueReviews = (admin?.targets || []).filter((t) => t.hasAnalysis && isReviewDue(t.nextReviewAt))
 
@@ -199,16 +258,16 @@ export function Home({
   }
 
   const cards = [
-    ['library', '析衡报告', BookOpen, count],
+    ['reports', '已有报告', BookOpen, count],
     ['draft', '待核验候选', ClipboardList, m.draft_ranked.length],
     ['verified', '终审标的', TrendingUp, m.ranked.length],
-    ['risk', '观察触发', ShieldAlert, alerts.length],
+    ['triggered', '触发条件', ShieldAlert, alerts.length],
   ] as const
   return (
     <>
       <div className="metrics">
         {cards.map(([id, label, Icon, n]) => (
-          <a key={id} href={'#' + id} className={'metric card ' + (id === 'risk' && n ? 'alert' : '')}>
+          <a key={id} href={'#' + id} className={'metric card ' + (id === 'triggered' && n ? 'alert' : '')}>
             <i>
               <Icon />
             </i>
@@ -241,9 +300,7 @@ export function Home({
                   })
                 }
               >
-                {autoBusy === '同步报告中…'
-                  ? autoBusy
-                  : `一键同步报告 (${unimportedReports.length + updatedReports.length})`}
+                {autoBusy === '同步报告中…' ? autoBusy : '同步新报告与未调整草稿'}
               </button>
             )}
             {staleRows.length > 0 && (
@@ -273,6 +330,8 @@ export function Home({
                   runAuto('导入低估候选…', async () => {
                     const r = await api<{ added: string[]; monitor: Monitor }>('watchlist/add-batch', {
                       limit: 5,
+                      at: scan?.generated_at,
+                      revision: m.revision,
                     })
                     onMonitor?.(r.monitor, `已一键导入 ${r.added.length} 只低估候选：${r.added.join('、')}`)
                   })
@@ -298,7 +357,7 @@ export function Home({
             <small className="muted">当前无终审标的触及 Gate 1/2 买点</small>
           )}
           {dueReviews.length > 0 && (
-            <a className="badge watch" href="#admin">
+            <a className="badge watch" href="#due">
               {dueReviews.length} 份深度报告复核到期 →
             </a>
           )}
@@ -366,7 +425,7 @@ export function Home({
             </a>
           </div>
           {pending.length > 0 && (
-            <a className="link" href="#risk">
+            <a className="link" href="#pending">
               {pending.length} 项到期或待核实 →
             </a>
           )}
@@ -412,11 +471,16 @@ export function Home({
     </>
   )
 }
-export function Risk({ data: m, open, watch }: Props) {
+export function Risk({
+  data: m,
+  open,
+  watch,
+  onMonitor,
+}: Props & { onMonitor: (m: Monitor, msg: string) => void }) {
   const cap = m.factor_audit.max_single_real_factor_pct
   return (
     <>
-      <WatchQueue data={m} watch={watch} />
+      <WatchQueue data={m} watch={watch} onMonitor={onMonitor} />
       <details className="risk-extras" open={!!m.factor_audit.warnings.length}>
         <summary>
           组合集中度与 A/H 比价{' '}

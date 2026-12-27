@@ -3,6 +3,8 @@ import { z } from 'zod'
 import { policy, stage, planSchema } from '../screener/model.js'
 import {
   addBatchFromScan,
+  changeScanList,
+  reviewBatch,
   Conflict,
   detail,
   importExternalRatings,
@@ -21,7 +23,14 @@ import {
   sources,
   update,
 } from '../screener/service.js'
-import { changeSchema, changeWatch, requestSchema, startWatch, watchView } from '../screener/watch-service.js'
+import {
+  batchWatches,
+  changeSchema,
+  changeWatch,
+  requestSchema,
+  startWatch,
+  watchView,
+} from '../screener/watch-service.js'
 import { scan, technicalCheck, universe } from '../screener/market.js'
 import { save } from '../screener/storage.js'
 import { alerts, barkStatus, message, send } from '../screener/bark.js'
@@ -35,6 +44,8 @@ const changes = z.record(z.string(), z.union([z.string(), z.number()])).default(
 const plan = planSchema.optional()
 const simulation = z.strictObject({ symbol, changes, plan, price: z.number().positive().optional() })
 const revision = z.number().int().nonnegative()
+const symbols = z.array(symbol).min(1).max(4000)
+const at = z.string().min(1).max(64)
 const market = z.enum(['US', 'CN'])
 const options = z.strictObject({
   market: z.enum(['US', 'CN', 'ALL']).default('ALL'),
@@ -56,6 +67,19 @@ router.get('/monitor', async (_req, res) => res.json(await monitorWithContext())
 router.post('/refresh', async (_req, res) => res.json(await refresh()))
 router.get('/policy', (_req, res) => res.json(policy))
 router.get('/reports', async (_req, res) => res.json(await reportCatalog()))
+router.post('/watches/batch', (req, res) => {
+  const p = z
+    .strictObject({
+      revision,
+      action: z.enum(['pause', 'resume', 'remove']),
+      items: z
+        .array(z.strictObject({ symbol, ids: z.array(z.string().min(1).max(200)).min(1).max(40) }))
+        .min(1)
+        .max(1000),
+    })
+    .parse(req.body)
+  res.json(batchWatches(p.revision, p.action, p.items))
+})
 router.get('/watch/:symbol', (req, res) => res.json(watchView(req.params.symbol)))
 router.post('/watch/:symbol', (req, res) =>
   res.json(changeWatch(req.params.symbol, changeSchema.parse(req.body))),
@@ -69,13 +93,11 @@ router.post('/target/:symbol/refresh-financials', async (req, res) =>
   res.json(await refreshFinancials(req.params.symbol)),
 )
 router.post('/target/:symbol/sync-report', async (req, res) =>
-  res.json(
-    await syncReport(
-      req.params.symbol,
-      z.strictObject({ revision }).parse(req.body || {}).revision,
-    ),
-  ),
+  res.json(await syncReport(req.params.symbol, z.strictObject({ revision }).parse(req.body || {}).revision)),
 )
+router.post('/reports/add-batch', async (req, res) => {
+  res.json(await syncAllReports(z.strictObject({ symbols, revision }).parse(req.body)))
+})
 router.post('/reports/sync-all', async (_req, res) => res.json(await syncAllReports()))
 router.post('/refresh-stale-financials', async (req, res) => {
   const p = z.strictObject({ max_days: z.number().int().min(30).max(730).default(120) }).parse(req.body || {})
@@ -110,11 +132,19 @@ router.post('/watchlist/add', async (req, res) => {
 router.post('/watchlist/add-batch', (req, res) => {
   const p = z
     .strictObject({
-      symbols: z.array(symbol).max(20).optional(),
+      symbols: symbols.optional(),
+      at: at.optional(),
+      revision: revision.optional(),
       limit: z.number().int().min(1).max(20).default(5),
     })
     .parse(req.body || {})
   res.status(201).json(addBatchFromScan(p))
+})
+router.post('/watchlist/batch', (req, res) => {
+  const p = z
+    .strictObject({ symbols, revision, from: stage, status: z.enum(['draft', 'verified', 'remove']) })
+    .parse(req.body)
+  res.json(reviewBatch(p.symbols, p.revision, p.from, p.status))
 })
 router.post('/watchlist/update', (req, res) => {
   const p = z.strictObject({ symbol, revision, changes, plan, status: stage }).parse(req.body)
@@ -125,7 +155,23 @@ router.post('/watchlist/remove', (req, res) => {
   res.json(update(p.symbol, p.revision, {}, 'remove'))
 })
 router.get('/universe', async (req, res) => res.json(await universe(market.parse(req.query.market))))
-router.get('/scan', (_req, res) => res.json({ job, scan: latestScan() }))
+router.get('/scan', (req, res) => {
+  const state = load()
+  const scan = latestScan(state, req.query.dismissed === '1')
+  res.json({
+    job,
+    scan,
+    dismissed:
+      state.dismissedScan && state.dismissedScan.at === scan?.generated_at
+        ? state.dismissedScan.symbols.length
+        : 0,
+  })
+})
+router.post('/scan/batch', (req, res) => {
+  const p = z.strictObject({ symbols, at, revision, restore: z.boolean() }).parse(req.body)
+  if (job.running) throw new Conflict('请等待扫描完成')
+  res.json(changeScanList(p.symbols, p.at, p.revision, p.restore))
+})
 router.get('/scan/status', (_req, res) => res.json(job))
 router.post('/scan/run', (req, res) => {
   const p = options.parse(req.body)

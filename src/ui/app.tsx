@@ -7,7 +7,6 @@ import {
   ClipboardList,
   Layers,
   ShieldCheck,
-  Send,
   Bell,
   Moon,
   Sun,
@@ -24,6 +23,7 @@ import type { Monitor } from '../screener/portfolio.js'
 import {
   api,
   convertible,
+  queueAnalysis,
   errorText,
   Modal,
   num,
@@ -34,7 +34,7 @@ import {
   type Admin,
 } from './common.js'
 import { Home, Ladder, Risk } from './portfolio.js'
-import { Library, Scanner, Publishing } from './sources.js'
+import { Library, Scanner } from './sources.js'
 import { WatchDialog } from './watch.js'
 import type { WatchView } from '../screener/watch-service.js'
 import { Research } from './research.js'
@@ -42,14 +42,23 @@ import './styles.css'
 
 const nav = [
   ['home', '研究总览', LayoutDashboard],
-  ['library', '析衡标的库', BookOpen],
+  ['library', '报告与分析', BookOpen],
   ['scan', '市场扫描', ScanSearch],
   ['draft', '候选研究', ClipboardList],
   ['verified', '终审阶梯', Layers],
   ['risk', '观察与证伪', ShieldCheck],
-  ['admin', '分析与发布', Send],
 ] as const
-const current = () => nav.find(([id]) => id === location.hash.slice(1)) || nav[0]
+const current = (route: string) => {
+  const hash = route.slice(1)
+  const aliases: Record<string, string> = {
+    admin: 'library',
+    due: 'library',
+    reports: 'library',
+    triggered: 'risk',
+    pending: 'risk',
+  }
+  return nav.find(([id]) => id === (aliases[hash] ?? hash)) || nav[0]
+}
 type Bark = { configured: boolean; target: string; alerts: { title: string; body: string }[] }
 function Notifications({ close }: { close: () => void }) {
   const [data, setData] = useState<Bark>(),
@@ -98,7 +107,8 @@ function Notifications({ close }: { close: () => void }) {
   )
 }
 function App() {
-  const [[view, title], setTitle] = useState(current)
+  const [hashRoute, setHashRoute] = useState(location.hash)
+  const [view, title] = current(hashRoute)
   const [dark, setDark] = useState(() => localStorage.getItem('xh-theme') === 'dark'),
     [data, setMonitor] = useState<Monitor>(),
     [admin, setAdmin] = useState<Admin>({ targets: [], pendingDeletions: [] }),
@@ -151,7 +161,7 @@ function App() {
     load()
     reload().catch((e) => setNotice(errorText(e)))
     const hash = () => {
-      setTitle(current())
+      setHashRoute(location.hash)
       setNotice('')
       window.scrollTo(0, 0)
     }
@@ -172,7 +182,8 @@ function App() {
   }, [view, dialog])
   const running = admin.targets.some((t) => t.status === 'analyzing')
   useEffect(() => {
-    if (!running && view !== 'admin') return
+    if (view === 'library') reload().catch((e) => setNotice(errorText(e)))
+    if (!running && view !== 'library') return
     const timer = setInterval(() => reload().catch((e) => setNotice(errorText(e))), 5000)
     return () => clearInterval(timer)
   }, [running, view])
@@ -221,9 +232,19 @@ function App() {
   }
   const compare = (s: string) =>
     action('正在对照来源…', async () => setDialog(await api<Sources>('sources/' + encodeURIComponent(s))))
+  const queue = {
+    known: new Set(admin.targets.map((t) => symbolKey(t.symbol))),
+    add: async (rows: { symbol: string }[]) => {
+      const msg = await queueAnalysis(rows)
+      await reload().catch(() => setNotice('任务已提交，请刷新查看分析列表'))
+      return msg
+    },
+  }
   const props = {
+    queue,
     compare,
     existing,
+    revision: data?.revision,
     removed: new Set(data?.removedSymbols),
     open,
     add,
@@ -234,7 +255,7 @@ function App() {
     },
   }
   const counts: Record<string, number> = {
-    library: reports.length,
+    library: new Set([...reports.map((r) => r.key), ...admin.targets.map((t) => symbolKey(t.symbol))]).size,
     draft: data?.draft_ranked.length || 0,
     verified: data?.ranked.length || 0,
     risk: data?.observations.filter((x) => x.breached).length || 0,
@@ -269,7 +290,12 @@ function App() {
             <a key={id} id={'tab-' + id} aria-current={view === id ? 'page' : undefined} href={'#' + id}>
               <Icon />
               {name}
-              {counts[id] > 0 && <b>{counts[id]}</b>}
+              {counts[id] > 0 && (
+                <b>
+                  {id === 'risk' ? '触发 ' : ''}
+                  {counts[id]}
+                </b>
+              )}
             </a>
           ))}
         </nav>
@@ -319,7 +345,7 @@ function App() {
               }}
             >
               <Plus />
-              添加标的
+              添加候选
             </button>
           </div>
         </header>
@@ -341,9 +367,14 @@ function App() {
             </div>
           )}
           {view === 'library' ? (
-            <Library reports={reports} {...props} />
-          ) : view === 'admin' ? (
-            <Publishing admin={admin} reload={reload} compare={compare} />
+            <Library
+              key={hashRoute}
+              reports={reports}
+              admin={admin}
+              reload={reload}
+              verified={new Set(data?.watchTargets.map((t) => t.symbol))}
+              {...props}
+            />
           ) : view === 'scan' ? (
             <Scanner {...props} />
           ) : !data ? (
@@ -361,11 +392,14 @@ function App() {
               onMonitor={props.onMonitor}
             />
           ) : view === 'risk' ? (
-            <Risk data={data} open={open} watch={watch} />
+            <Risk key={hashRoute} data={data} open={open} watch={watch} onMonitor={props.onMonitor} />
           ) : (
             <Ladder
+              queue={queue}
               rows={view === 'draft' ? data.draft_ranked : data.ranked}
               draft={view === 'draft'}
+              revision={data.revision}
+              onMonitor={props.onMonitor}
               watch={watch}
               open={open}
             />
@@ -380,7 +414,7 @@ function App() {
       ) : dialog === 'add' ? (
         <Modal
           id="add-dialog"
-          title="添加研究标的"
+          title="添加私人研究候选"
           close={() => {
             if (!busy) close()
           }}
@@ -413,7 +447,7 @@ function App() {
                     ? matching.name + ' · 可从析衡严格 DCF 带入历史假设。'
                     : '输入美股、A 股或港股代码获取公开财报（美股支持 US-GAAP 与 20-F IFRS，港股支持东方财富财报或析衡严格 DCF）。'}
               </p>
-              <small>新标的先进入私人候选池，不调用付费模型。</small>
+              <small>新标的先进入私人候选池，不调用付费模型。需要生成报告请在「报告与分析」加入待分析。</small>
               {(localError || busy) && (
                 <p className="negative" role="status">
                   {busy || localError}

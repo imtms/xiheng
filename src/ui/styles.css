@@ -1553,7 +1553,7 @@ th button svg {
 @media (max-width: 800px) {
   nav {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 3px;
   }
   nav a {
@@ -2025,4 +2025,59 @@ a.citation {
   td[data-label='基准隐含 IRR'],td[data-label='基准安全边际'] {
     flex-wrap: wrap;
   }
+}
+
+/* Selection lives in the first cell so mobile cards and desktop tables share the same actions. */
+.batch-bar {
+  padding: var(--m) var(--block);
+  border-top: 1px solid var(--rule);
+  background: var(--soft);
+  gap: var(--m);
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.pick, .pick-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--s);
+  min-width: 0;
+}
+.pick {
+  cursor: pointer;
+  min-height: 32px;
+  flex-shrink: 0;
+  padding: 4px;
+}
+.pick input[type=checkbox] {
+  accent-color: var(--green);
+  margin: 0;
+  width: 17px;
+  height: 17px;
+  min-height: 0;
+  cursor: pointer;
+}
+.selected-row { background: color-mix(in srgb, var(--green) 7%, transparent) }
+.pick-cell > div { min-width: 0; text-align: left }
+.condition-text {
+  white-space: normal;
+  text-align: left;
+  max-width: 520px;
+  overflow-wrap: anywhere;
+}
+.task-actions details { margin-top: var(--s); font-size:var(--xs) }
+.task-actions .inline { flex-wrap:wrap }
+#library-table .detail { white-space:normal; max-width:260px; overflow-wrap:anywhere }
+.watch-queue > .card { border:0; box-shadow:none; border-radius:0 }
+.watch-filter, .watch-tools { flex-wrap:wrap }
+@media(max-width:800px) {
+  #library-table td[data-label='分析与发布'],
+  #library-table td[data-label='复核安排'] { grid-column:1/-1 }
+  #library-table .task-cell .company { display:inline; margin-left:6px }
+  #library-table .task-actions details summary { padding:6px 0 }
+  .watch-filter select { grid-column:1/-1 }
+  .batch-bar { gap:6px }
+  .task-actions, .condition-text { width:100%; min-width:0 }
+  .watch-filter .segments { grid-column:1/-1 }
+  td[data-label='观察条件'] { grid-column:1/-1 }
+  #library-table .pick-cell .stock { display:block; white-space:normal; overflow-wrap:anywhere }
 }

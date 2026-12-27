@@ -191,31 +191,36 @@ export const listPendingDeletions = async () => {
   return [...pendingDeletions].sort()
 }
 
-export const createTask = (rawSymbol: string) =>
+export const createTasks = (symbols: string[]) =>
   changeTasks((next) => {
-    const symbol = requireValidSymbol(rawSymbol)
-    const existing =
-      next.get(symbol) ?? [...next.values()].find((task) => symbolKey(task.symbol) === symbolKey(symbol))
-    if (existing) return { task: existing, created: false }
+    const known = new Map([...next.values()].map((task) => [symbolKey(task.symbol), task]))
+    return symbols.map((rawSymbol) => {
+      const symbol = requireValidSymbol(rawSymbol)
+      const existing = next.get(symbol) ?? known.get(symbolKey(symbol))
+      if (existing) return { task: existing, created: false }
 
-    const task: AnalysisTask = {
-      symbol,
-      name: null,
-      market: null,
-      status: 'waiting',
-      requestedAt: new Date().toISOString(),
-      lastAnalyzedAt: null,
-      lastPublishedAt: null,
-      lastError: null,
-      hasAnalysis: false,
-      pendingPush: false,
-      nextReviewAt: null,
-      reviewReason: null,
-      reviewSource: null,
-    }
-    next.set(symbol, task)
-    return { task, created: true }
+      const task: AnalysisTask = {
+        symbol,
+        name: null,
+        market: null,
+        status: 'waiting',
+        requestedAt: new Date().toISOString(),
+        lastAnalyzedAt: null,
+        lastPublishedAt: null,
+        lastError: null,
+        hasAnalysis: false,
+        pendingPush: false,
+        nextReviewAt: null,
+        reviewReason: null,
+        reviewSource: null,
+      }
+      next.set(symbol, task)
+      known.set(symbolKey(symbol), task)
+      return { task, created: true }
+    })
   })
+
+export const createTask = async (symbol: string) => (await createTasks([symbol]))[0]
 
 export const updateTask = (rawSymbol: string, patch: Partial<Omit<AnalysisTask, 'symbol'>>) =>
   changeTasks((next, deleted) => {
@@ -237,16 +242,18 @@ export const updateTask = (rawSymbol: string, patch: Partial<Omit<AnalysisTask, 
     return updated
   })
 
-export const removeTask = (rawSymbol: string, publishDeletion: boolean) =>
-  changeTasks((next, deleted) => {
-    const symbol = requireValidSymbol(rawSymbol)
-    const task = next.get(symbol)
-    if (!task) throw new Error('标的不存在。')
-    if (task.status === 'analyzing') throw Error('请等待标的分析完成。')
-    next.delete(symbol)
-    if (publishDeletion) deleted.add(symbol)
-    return task
-  })
+export const removeTasks = (symbols: string[]) =>
+  changeTasks((next, deleted) =>
+    symbols.map((rawSymbol) => {
+      const symbol = requireValidSymbol(rawSymbol)
+      const task = next.get(symbol)
+      if (!task) throw new Error('标的不存在。')
+      if (task.status === 'analyzing') throw Error('请等待标的分析完成。')
+      next.delete(symbol)
+      if (task.lastPublishedAt) deleted.add(symbol)
+      return task
+    }),
+  )
 
 export const markChangesPublished = (rawSymbols: string[], rawDeletedSymbols: string[], publishedAt: string) =>
   changeTasks((next, deleted) => {
